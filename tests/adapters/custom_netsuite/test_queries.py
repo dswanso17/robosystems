@@ -17,7 +17,7 @@ class TestTransactionQueries:
     assert sql == (
       "SELECT t.id, t.tranid, t.type, TO_CHAR(t.trandate, 'YYYY-MM-DD') AS "
       "trandate, t.postingperiod, t.entity, t.memo, t.currency, t.exchangerate, "
-      "t.foreigntotal, t.posting, t.voided, t.status, t.externalid, "
+      "t.foreigntotal, t.posting, t.voided, t.reversal, t.status, t.externalid, "
       "TO_CHAR(t.duedate, 'YYYY-MM-DD') AS duedate, "
       "TO_CHAR(t.lastmodifieddate, 'YYYY-MM-DD HH24:MI:SS') AS lastmodifieddate "
       "FROM transaction t WHERE (t.posting = 'T' OR t.voided = 'T') AND "
@@ -70,4 +70,15 @@ class TestTransactionQueries:
     )
     assert "d.deleteddate >= TO_TIMESTAMP('2026-11-28 00:00:00'" in (
       queries.deleted_records(datetime(2026, 11, 28))
+    )
+
+
+@pytest.mark.unit
+class TestReferenceQueries:
+  def test_subsidiaries_do_not_join_the_currency_table(self):
+    assert "currency c" not in queries.subsidiaries()
+
+  def test_currencies_by_id(self):
+    assert queries.currencies(["1", "2"]) == (
+      "SELECT c.id, c.symbol FROM currency c WHERE c.id IN (1, 2)"
     )

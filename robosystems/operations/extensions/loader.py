@@ -22,6 +22,9 @@ from robosystems.operations.roboledger.entry_status import SUPERSEDED_ENTRY_STAT
 # to True only once its handlers are verified end to end.
 _SOURCE_AUTO_COMMITS: dict[str, bool] = {
   "quickbooks": True,
+  # Fork-only: NetSuite's GL lines are posted before they sync; graduated
+  # with tests/adapters/custom_netsuite/pipeline/test_load.py.
+  "netsuite": True,
 }
 
 
@@ -100,6 +103,53 @@ _QB_CONTRA_ASSET_SUB_TYPE_PREFIXES: tuple[str, ...] = (
 )
 
 
+# NetSuite account types (the account record's internal type ids) → the same
+# FASB traits. Fork-only (adapters/custom_netsuite). Statistical and
+# non-posting accounts never load as elements, so they are not listed.
+_NETSUITE_ACCOUNT_TYPE_TO_TRAIT: dict[str, str] = {
+  "Bank": "asset",
+  "AcctRec": "asset",
+  "UnbilledRec": "asset",
+  "OthCurrAsset": "asset",
+  "DeferExpense": "asset",
+  "FixedAsset": "asset",
+  "OthAsset": "asset",
+  "AcctPay": "liability",
+  "CredCard": "liability",
+  "OthCurrLiab": "liability",
+  "DeferRevenue": "liability",
+  "LongTermLiab": "liability",
+  "Equity": "equity",
+  "Income": "revenue",
+  "OthIncome": "revenue",
+  "COGS": "expense",
+  "Expense": "expense",
+  "OthExpense": "expense",
+}
+
+_NETSUITE_ACCOUNT_TYPE_TO_LIQUIDITY: dict[str, str] = {
+  "Bank": "current",
+  "AcctRec": "current",
+  "UnbilledRec": "current",
+  "OthCurrAsset": "current",
+  "DeferExpense": "current",
+  "FixedAsset": "noncurrent",
+  "OthAsset": "noncurrent",
+  "AcctPay": "current",
+  "CredCard": "current",
+  "OthCurrLiab": "current",
+  "DeferRevenue": "current",
+  "LongTermLiab": "noncurrent",
+}
+
+# Source → (account_type → EFS trait, account_type → liquidity trait). A
+# source not listed derives no traits.
+_ACCOUNT_TYPE_TRAIT_MAPS: dict[str, tuple[dict[str, str], dict[str, str]]] = {
+  "quickbooks": (_QB_ACCOUNT_TYPE_TO_TRAIT, _QB_ACCOUNT_TYPE_TO_LIQUIDITY),
+  "netsuite": (_NETSUITE_ACCOUNT_TYPE_TO_TRAIT, _NETSUITE_ACCOUNT_TYPE_TO_LIQUIDITY),
+}
+
+
 def _is_qb_contra_asset_sub_type(sub_type: str | None) -> bool:
   if not sub_type:
     return False
@@ -126,12 +176,21 @@ def _looks_like_contra_asset_name(name: str | None) -> bool:
   return any(marker in lowered for marker in _CONTRA_ASSET_NAME_MARKERS)
 
 
-def _account_efs_identifier(meta: dict, name: str | None) -> str | None:
-  """FASB EFS trait for a source account; None when account_type is missing or unknown."""
+def _account_efs_identifier(
+  meta: dict, name: str | None, source: str = "quickbooks"
+) -> str | None:
+  """FASB EFS trait for a source account; None when account_type is missing or unknown.
+
+  A source with no map of its own reads QuickBooks' (the behaviour before
+  the maps were per source).
+  """
   acct_type = meta.get("account_type")
   if not acct_type:
     return None
-  efs_identifier = _QB_ACCOUNT_TYPE_TO_TRAIT.get(acct_type)
+  type_to_efs = _ACCOUNT_TYPE_TRAIT_MAPS.get(
+    source, _ACCOUNT_TYPE_TRAIT_MAPS["quickbooks"]
+  )[0]
+  efs_identifier = type_to_efs.get(acct_type)
   if efs_identifier == "asset" and (
     _is_qb_contra_asset_sub_type(meta.get("account_sub_type"))
     or _looks_like_contra_asset_name(name)
@@ -146,6 +205,7 @@ _ADAPTER_QNAME_PREFIXES: dict[str, str] = {
   "quickbooks": "qb",
   "xero": "xero",
   "plaid": "plaid",
+  "netsuite": "ns",
 }
 
 
@@ -694,7 +754,7 @@ class OLTPLoader:
           )
 
           meta = _parse_metadata(row.get("metadata"))
-          efs_identifier = _account_efs_identifier(meta, str(row["name"]))
+          efs_identifier = _account_efs_identifier(meta, str(row["name"]), source)
           resolved_qname = _resolve_element_qname(ext_id)
 
           if ext_id in existing_elements:
@@ -880,12 +940,13 @@ class OLTPLoader:
 
     Idempotent. An adapter-written EFS trait that no longer matches the
     derivation is replaced; a trait with any other provenance is a deliberate
-    override and is left alone. QuickBooks only for now.
+    override and is left alone. Only sources with an account-type map
+    (``_ACCOUNT_TYPE_TRAIT_MAPS``).
     """
-    if source != "quickbooks":
+    maps = _ACCOUNT_TYPE_TRAIT_MAPS.get(source)
+    if maps is None:
       return 0
-    type_to_efs = _QB_ACCOUNT_TYPE_TO_TRAIT
-    type_to_liquidity = _QB_ACCOUNT_TYPE_TO_LIQUIDITY
+    type_to_efs, type_to_liquidity = maps
 
     from robosystems.models.extensions import Element
     from robosystems.models.extensions.element_trait import ElementTrait
@@ -961,7 +1022,7 @@ class OLTPLoader:
       acct_type = meta.get("account_type")
       if not acct_type:
         continue
-      efs_identifier = _account_efs_identifier(meta, str(elem.name))
+      efs_identifier = _account_efs_identifier(meta, str(elem.name), source)
       if efs_identifier is None:
         logger.warning(
           "Unknown %s account_type %r on element %s — skipping trait",

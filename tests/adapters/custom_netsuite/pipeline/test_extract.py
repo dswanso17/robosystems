@@ -26,10 +26,8 @@ from robosystems.adapters.custom_netsuite.pipeline.extract import (
 )
 from robosystems.adapters.custom_netsuite.pipeline.utils import RAW_TABLES
 from tests.adapters.custom_netsuite.conftest import ACCOUNT_ID, TBA
-from tests.adapters.custom_netsuite.fake_netsuite import FakeNetSuite
 from tests.adapters.custom_netsuite.fake_suiteql import (
   TABLES,
-  FakeSuiteQL,
   synthetic_books,
 )
 
@@ -57,12 +55,6 @@ def _ids(extract_dir: Path, name: str, column: str = "id") -> list[str]:
 
 
 @pytest.fixture
-def books(fake: FakeNetSuite) -> FakeSuiteQL:
-  fake.suiteql_db = synthetic_books()
-  return fake.suiteql_db
-
-
-@pytest.fixture
 def extract_dir(tmp_path: Path) -> Path:
   return tmp_path / "extract"
 
@@ -82,19 +74,57 @@ class TestWindows:
   def test_first_sync_reads_the_lookback(self, books, tba_client, extract_dir):
     result = _run(tba_client, extract_dir)
 
-    # The sales order never posts; the voided invoice is read anyway.
+    # The sales order never posts; the zero-voided invoice still does.
     assert _ids(extract_dir, "raw_transactions") == ["103", "104", "106"]
     lines = _read(extract_dir, "raw_transaction_lines")
-    assert lines.column("transaction_id").to_pylist() == ["104", "104", "106", "106"]
+    assert lines.column("transaction_id").to_pylist() == [
+      "103",
+      "103",
+      "104",
+      "104",
+      "106",
+      "106",
+    ]
     plan = result.plan
     assert (plan.mode, plan.window_start) == ("trandate", "2026-10-06")
     assert plan.watermark is None
     assert plan.next_watermark == "2026-12-04 22:05:00"
     assert (plan.deletions_checked, plan.reason) == (False, "no_watermark")
     assert plan.voids == [
-      {"id": "103", "type": "CustInvc", "last_modified": "2026-12-01 12:00:00"}
+      {
+        "id": "103",
+        "type": "CustInvc",
+        "last_modified": "2026-12-01 12:00:00",
+        "reversed": False,
+      }
     ]
     assert read_plan(extract_dir) == plan
+
+  def test_a_void_by_reversing_journal_is_marked_reversed(
+    self, fake, tba_client, extract_dir
+  ):
+    columns, rows = TABLES["transaction"]
+    row = dict.fromkeys(columns)
+    row.update(
+      id=107,
+      tranid="PYMT-2",
+      type="CustPymt",
+      trandate="2026-11-22",
+      lastmodifieddate="2026-12-02 09:00:00",
+      entity=10,
+      currency=1,
+      posting="T",
+      voided="T",
+      reversal=108,
+    )
+    fake.suiteql_db = synthetic_books(
+      {"transaction": (columns, [*rows, tuple(row[c] for c in columns)])}
+    )
+    plan = _run(tba_client, extract_dir).plan
+    assert [(v["id"], v["reversed"]) for v in plan.voids] == [
+      ("103", False),
+      ("107", True),
+    ]
 
   def test_a_watermark_reads_changes_in_any_period(
     self, books, tba_client, extract_dir
@@ -108,7 +138,8 @@ class TestWindows:
     assert plan.watermark == "2026-11-29 00:00:00"
     assert plan.deletions_checked is True
     assert plan.reason is None
-    # From a day before the watermark; the October deletion is older.
+    # From a day before the watermark; the October deletion is older, and
+    # the deleted customer 104 shares its id with a live transaction.
     assert plan.deletions == [
       {"id": "107", "type": "Journal Entry", "deleted_at": "2026-12-02 08:00:00"},
       {"id": "12", "type": "Customer", "deleted_at": "2026-12-03 14:00:00"},
@@ -132,7 +163,7 @@ class TestWindows:
       "104",
       "106",
     ]
-    assert _read(extract_dir, "raw_transaction_lines").num_rows == 10
+    assert _read(extract_dir, "raw_transaction_lines").num_rows == 12
     assert result.plan.mode == "all"
     assert result.plan.deletions_checked is True
 
@@ -291,6 +322,40 @@ class TestCurrencyAndScope:
     with pytest.raises(MultiCurrencyNotSupportedError, match="base currency is CAD"):
       _run(tba_client, extract_dir)
 
+  def test_subsidiary_currency_symbols_are_written(
+    self, books, tba_client, extract_dir
+  ):
+    _run(tba_client, extract_dir)
+    symbols = _ids(extract_dir, "raw_subsidiaries", "currency_symbol")
+    assert symbols == ["USD", "USD", "USD"]
+
+  def test_a_missing_currency_table_loads_with_a_warning(
+    self, books, tba_client, extract_dir, caplog
+  ):
+    books.drop("currency")
+    result = _run(tba_client, extract_dir)
+    assert result.subsidiaries_in_scope == ["1", "2"]
+    assert result.counts["raw_transactions"] == 3
+    assert "currency table not readable" in caplog.text
+
+  def test_a_missing_currency_table_with_two_currencies_is_refused(
+    self, fake, tba_client, extract_dir
+  ):
+    fake.suiteql_db = synthetic_books({"subsidiary": _subsidiaries({2: 2})})
+    fake.suiteql_db.drop("currency")
+    with pytest.raises(MultiCurrencyNotSupportedError, match="more than one"):
+      _run(tba_client, extract_dir)
+
+  def test_no_subsidiary_or_currency_table_loads_with_a_warning(
+    self, books, tba_client, extract_dir, caplog
+  ):
+    books.drop("subsidiary")
+    books.drop("currency")
+    result = _run(tba_client, extract_dir)
+    assert result.subsidiaries_in_scope == []
+    assert result.counts["raw_transactions"] == 3
+    assert "currency table not readable" in caplog.text
+
 
 def _second_book():
   columns, rows = TABLES["transactionaccountingline"]
@@ -327,7 +392,7 @@ class TestPaging:
     line_queries = [q for q in books.queries if "FROM transactionaccountingline" in q]
     assert len(line_queries) == 3
     assert "IN (100, 101)" in line_queries[0]
-    assert _read(extract_dir, "raw_transaction_lines").num_rows == 10
+    assert _read(extract_dir, "raw_transaction_lines").num_rows == 12
 
   def test_a_throttled_page_is_retried(
     self, fake, books, tba_client, extract_dir, sleeps

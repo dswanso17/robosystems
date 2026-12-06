@@ -133,6 +133,9 @@ def run_extract(
         "id": str(h["id"]),
         "type": h.get("type"),
         "last_modified": h.get("lastmodifieddate"),
+        # A void with a reversal link was undone by a reversing journal,
+        # which syncs as its own transaction; only a zero void is retracted.
+        "reversed": bool(h.get("reversal")),
       }
       for h in headers
       if h.get("voided") == "T"
@@ -150,25 +153,37 @@ def run_extract(
   return ExtractResult(plan=plan, counts=counts, subsidiaries_in_scope=in_scope)
 
 
+_SINGLE_CURRENCY_WARNING = (
+  "NetSuite currency table not readable (Multiple Currencies is off, or the "
+  "role lacks the Currency permission); loading the books as USD without "
+  "checking"
+)
+
+
 def check_base_currency(
   client: NetSuiteClient, subsidiary_id: str, *, log: Any = logger
 ) -> tuple[list[dict[str, Any]], list[str]]:
   """The subsidiaries, and the ids of those this sync loads, once every one
   of them is known to keep its books in USD.
 
-  An account without OneWorld refuses the subsidiary table; its single base
-  currency is checked instead.
+  An account that refuses the subsidiary table has its single base currency
+  checked instead. An account with Multiple Currencies off has no currency
+  table at all: its books are in one currency whose symbol SuiteQL can't
+  show, so the sync goes ahead with a warning.
   """
   try:
     subsidiaries = client.suiteql(queries.subsidiaries())
   except NetSuiteRequestError as exc:
     log.info(f"No subsidiary table ({exc.code}); checking the base currency")
-    symbols = sorted(
-      {str(r.get("symbol") or "") for r in client.suiteql(queries.base_currency())}
-    )
-    if symbols != ["USD"]:
+    try:
+      rows = client.suiteql(queries.base_currency())
+    except NetSuiteRequestError:
+      log.warning(_SINGLE_CURRENCY_WARNING)
+      return [], []
+    base = sorted({str(r.get("symbol") or "") for r in rows})
+    if base != ["USD"]:
       raise MultiCurrencyNotSupportedError(
-        f"NetSuite account base currency is {', '.join(symbols) or 'unknown'}; "
+        f"NetSuite account base currency is {', '.join(base) or 'unknown'}; "
         "only USD books are supported."
       ) from exc
     return [], []
@@ -179,6 +194,24 @@ def check_base_currency(
       raise ValueError(f"NetSuite subsidiary {subsidiary_id} not found")
   else:
     in_scope = [s for s in subsidiaries if s.get("iselimination") != "T"]
+
+  currency_ids = sorted({str(s["currency"]) for s in in_scope if s.get("currency")})
+  symbols: dict[str, str] = {}
+  if currency_ids:
+    try:
+      rows = client.suiteql(queries.currencies(currency_ids))
+    except NetSuiteRequestError as exc:
+      if len(currency_ids) > 1:
+        raise MultiCurrencyNotSupportedError(
+          "NetSuite subsidiaries use more than one currency and the currency "
+          "table can't be read; only USD books are supported."
+        ) from exc
+      log.warning(_SINGLE_CURRENCY_WARNING)
+      return subsidiaries, [str(s.get("id")) for s in in_scope]
+    symbols = {str(r.get("id")): str(r.get("symbol") or "") for r in rows}
+  for s in subsidiaries:
+    s["currency_symbol"] = symbols.get(str(s.get("currency")))
+
   offending = sorted(
     f"{s.get('name') or s.get('id')} ({s.get('currency_symbol') or 'unknown'})"
     for s in in_scope
@@ -243,16 +276,30 @@ def _plan_deletions(
     log.warning(f"Could not read NetSuite deletions: {exc}")
     plan.reason = f"deleted_records_unavailable: {exc.code or exc.status}"
     return
+  candidates = [r for r in rows if r.get("recordid") is not None]
+  # Record ids repeat across record types (a customer and a transaction can
+  # share one), so a deletion counts only once no transaction holds its id.
+  ids = sorted({str(r["recordid"]) for r in candidates}, key=int)
+  still_there: set[str] = set()
+  for chunk in chunks(ids, LINE_CHUNK_SIZE):
+    still_there.update(
+      str(r.get("id")) for r in client.suiteql(queries.transaction_ids(list(chunk)))
+    )
   plan.deletions_checked = True
   plan.deletions = [
     {
-      "id": str(r.get("recordid")),
+      "id": str(r["recordid"]),
       "type": r.get("type"),
       "deleted_at": r.get("deleteddate"),
     }
-    for r in rows
-    if r.get("recordid") is not None
+    for r in candidates
+    if str(r["recordid"]) not in still_there
   ]
+  if still_there:
+    log.info(
+      f"{len(still_there)} deleted record id(s) still name a live transaction; "
+      "those deletions were of other record types"
+    )
 
 
 def _keyset(

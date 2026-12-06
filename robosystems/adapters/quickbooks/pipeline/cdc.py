@@ -491,7 +491,9 @@ def _retract(
   accepted["entries"] = []
   accepted["source_removed"] = True
   accepted["source_removed_transaction_ids"] = qb_ids
-  if void_reason == VOIDED_REASON:
+  # By prefix, so another source's ``voided_in_*`` reason reads the same
+  # (the fork's NetSuite adapter retracts through here).
+  if void_reason.startswith("voided_"):
     accepted["voided_upstream"] = True
   else:
     accepted["deleted_upstream"] = True

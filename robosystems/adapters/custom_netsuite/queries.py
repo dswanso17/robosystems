@@ -49,18 +49,23 @@ SUBSIDIARY_COLUMNS = (
 
 
 def subsidiaries() -> str:
-  """OneWorld only: an account without subsidiaries refuses the table."""
+  """Every subsidiary. A sandbox without OneWorld still returns its single
+  subsidiary here. ``currency_symbol`` is filled in from :func:`currencies`,
+  which is read on its own because the currency table can be missing."""
   return (
     "SELECT s.id, s.name, s.fullname, s.parent, s.country, s.iselimination, "
-    "s.isinactive, s.currency, c.symbol AS currency_symbol "
-    "FROM subsidiary s LEFT JOIN currency c ON c.id = s.currency "
-    "ORDER BY s.id"
+    "s.isinactive, s.currency FROM subsidiary s ORDER BY s.id"
   )
 
 
+def currencies(ids: list[str]) -> str:
+  """Symbols of some currencies. An account with Multiple Currencies off has
+  no currency table (seen in a sandbox), and this query fails."""
+  return f"SELECT c.id, c.symbol FROM currency c WHERE c.id IN {in_list(ids)}"
+
+
 def base_currency() -> str:
-  """The base currency of an account without subsidiaries (verify in a
-  sandbox)."""
+  """The base currency, for an account that refuses the subsidiary table."""
   return "SELECT c.id, c.symbol FROM currency c WHERE c.isbasecurrency = 'T'"
 
 
@@ -229,6 +234,7 @@ TRANSACTION_COLUMNS = (
   "foreigntotal",
   "posting",
   "voided",
+  "reversal",
   "status",
   "externalid",
   "duedate",
@@ -247,7 +253,7 @@ def transactions(window: Window, after: str) -> str:
   return (
     "SELECT t.id, t.tranid, t.type, "
     f"{_date('t.trandate', 'trandate')}, t.postingperiod, t.entity, t.memo, "
-    "t.currency, t.exchangerate, t.foreigntotal, t.posting, t.voided, "
+    "t.currency, t.exchangerate, t.foreigntotal, t.posting, t.voided, t.reversal, "
     f"t.status, t.externalid, {_date('t.duedate', 'duedate')}, "
     f"{_timestamp('t.lastmodifieddate', 'lastmodifieddate')} "
     f"FROM transaction t WHERE {' AND '.join(where)} ORDER BY t.id"
@@ -304,6 +310,11 @@ def transaction_lines(
     f"WHERE {' AND '.join(where)} "
     "ORDER BY tal.transaction, tal.transactionline, tal.accountingbook"
   )
+
+
+def transaction_ids(ids: list[str]) -> str:
+  """Which of these ids a transaction still holds."""
+  return f"SELECT t.id FROM transaction t WHERE t.id IN {in_list(ids)} ORDER BY t.id"
 
 
 DELETED_RECORD_COLUMNS = ("recordid", "type", "deleteddate")

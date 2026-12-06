@@ -151,6 +151,7 @@ _TRANSACTION = (
   "foreigntotal",
   "posting",
   "voided",
+  "reversal",
   "status",
   "externalid",
   "duedate",
@@ -172,6 +173,7 @@ def _txn(
   total: str | None = None,
   posting: str = "T",
   voided: str = "F",
+  reversal: int | None = None,
   status: str | None = None,
   externalid: str | None = None,
   duedate: str | None = None,
@@ -190,6 +192,7 @@ def _txn(
     total,
     posting,
     voided,
+    reversal,
     status,
     externalid,
     duedate,
@@ -393,7 +396,7 @@ TABLES: dict[str, tuple[tuple[str, ...], list[Row]]] = {
         period=4,
         memo="Reclass",
       ),
-      # A voided invoice: no longer posting, still read.
+      # A zero-voided invoice: still posting, its amounts set to zero.
       _txn(
         103,
         "INV-1002",
@@ -402,7 +405,6 @@ TABLES: dict[str, tuple[tuple[str, ...], list[Row]]] = {
         "2026-12-01 12:00:00",
         period=5,
         entity=11,
-        posting="F",
         voided="T",
         status="V",
       ),
@@ -484,8 +486,8 @@ TABLES: dict[str, tuple[tuple[str, ...], list[Row]]] = {
       (101, 1, 1, 6, "200", None, "200", "T"),
       (102, 1, 1, 6, "50", None, "50", "T"),
       (102, 2, 1, 1, None, "50", "-50", "T"),
-      (103, 0, 1, 2, "75", None, "75", "F"),
-      (103, 1, 1, 5, None, "75", "-75", "F"),
+      (103, 0, 1, 2, "0", None, "0", "T"),
+      (103, 1, 1, 5, None, "0", "0", "T"),
       (104, 0, 1, 1, "500", None, "500", "T"),
       (104, 1, 1, 2, None, "500", "-500", "T"),
       (106, 0, 1, 2, "75", None, "75", "T"),
@@ -498,6 +500,8 @@ TABLES: dict[str, tuple[tuple[str, ...], list[Row]]] = {
       (90, "Journal Entry", "2026-10-01 09:00:00", "JE-0"),
       (107, "Journal Entry", "2026-12-02 08:00:00", "JE-7"),
       (12, "Customer", "2026-12-03 14:00:00", "C-102"),
+      # A customer whose id a live transaction also holds.
+      (104, "Customer", "2026-12-03 15:00:00", "C-104"),
     ],
   ),
 }

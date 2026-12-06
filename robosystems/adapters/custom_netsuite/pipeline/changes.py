@@ -13,23 +13,32 @@ The watermark is NetSuite's own rendering of a timestamp, in the account's
 time zone, and is only ever compared with another NetSuite timestamp. It is
 taken from the newest ``lastmodifieddate`` before the sync reads anything,
 less ``WATERMARK_SKEW``.
+
+``apply_changes`` finishes the plan after the load: it retracts deleted and
+directly voided transactions the way QuickBooks' deletions are retracted.
 """
 
 from __future__ import annotations
 
 import json
 from dataclasses import asdict, dataclass, field
-from datetime import date, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
+
+from sqlalchemy import select
+from sqlalchemy.orm import Session
 
 from robosystems.adapters.custom_netsuite.client.suiteql import (
   PY_TIMESTAMP_FORMAT,
   parse_timestamp,
 )
 from robosystems.adapters.custom_netsuite.queries import Window
+from robosystems.logger import logger
+from robosystems.models.extensions.roboledger.event import Event
 
 PLAN_FILE = "change_plan.json"
+SOURCE = "netsuite"
 
 # Wide enough for a DST fall-back, when an account's local hour repeats and
 # a later edit can carry an earlier stamp. Re-reading the overlap is cheap:
@@ -119,6 +128,11 @@ def window_start(window: Window) -> str | None:
   return None
 
 
+def stored_watermark(plan: ChangePlan) -> datetime | None:
+  """The next watermark as the connection stores it: naive, NetSuite's text."""
+  return parse_timestamp(plan.next_watermark) if plan.next_watermark else None
+
+
 def format_watermark(watermark: datetime | None) -> str | None:
   return None if watermark is None else _naive(watermark).strftime(PY_TIMESTAMP_FORMAT)
 
@@ -141,3 +155,81 @@ def read_plan(extract_dir: Path) -> ChangePlan | None:
   if not path.exists():
     return None
   return ChangePlan.from_dict(json.loads(path.read_text()))
+
+
+VOID_REASON = "deleted_in_netsuite"
+VOIDED_REASON = "voided_in_netsuite"
+
+
+@dataclass
+class ApplyResult:
+  voided: int = 0
+  flagged: int = 0
+  skipped: int = 0
+  already_applied: int = 0
+  unmatched: int = 0
+  # Voids by reversing journal: the reversal is its own transaction.
+  reversed_upstream: int = 0
+
+
+def apply_changes(
+  session: Session, plan: ChangePlan, *, now: datetime | None = None
+) -> ApplyResult:
+  """Retract what NetSuite deleted or voided, after the load's upsert, by
+  the event's status, the way QuickBooks' deletions are retracted.
+
+  An unposted event is voided with the reason. A posted one becomes a
+  reconciling item whose accepted payload carries no entry. One already
+  retracted, or already carrying this change, is left as it is, so a plan
+  applied twice applies once. A transaction's internal id is its event's
+  external id: NetSuite numbers every transaction type from one sequence.
+  """
+  from robosystems.adapters.quickbooks.pipeline.cdc import CdcApplyResult, _retract
+
+  result = ApplyResult()
+  stamp = (now or datetime.now(UTC)).isoformat()
+  reasons: dict[str, str] = {}
+  for deletion in plan.deletions:
+    reasons[str(deletion["id"])] = VOID_REASON
+  for void in plan.voids:
+    if void.get("reversed"):
+      result.reversed_upstream += 1
+      continue
+    reasons.setdefault(str(void["id"]), VOIDED_REASON)
+  if not reasons:
+    return result
+
+  events = (
+    session.execute(
+      select(Event)
+      .where(Event.source == SOURCE, Event.external_id.in_(sorted(reasons)))
+      .order_by(Event.id)
+      .with_for_update()
+    )
+    .scalars()
+    .all()
+  )
+  applied = CdcApplyResult()
+  for event in events:
+    ext_id = str(event.external_id)
+    _retract(
+      event,
+      [ext_id],
+      applied,
+      stamp=stamp,
+      published=False,
+      void_reason=reasons[ext_id],
+    )
+  result.voided = applied.voided
+  result.flagged = applied.flagged
+  result.skipped = applied.skipped
+  result.already_applied = applied.already_applied
+  result.unmatched = len(reasons) - len(events)
+  session.flush()
+  logger.info(
+    f"NetSuite changes applied: {result.voided} voided, {result.flagged} flagged, "
+    f"{result.already_applied} already applied, {result.skipped} already "
+    f"retracted, {result.unmatched} never synced, {result.reversed_upstream} "
+    "reversed by journal"
+  )
+  return result

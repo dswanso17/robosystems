@@ -509,6 +509,7 @@ def _staging_sql(graph_id: str, entity_id: str, connstr: str) -> dict[str, str]:
         WHEN e.external_source = 'quickbooks' THEN COALESCE(e.qname, 'qb:' || e.code)
         WHEN e.external_source = 'xero' THEN COALESCE(e.qname, 'xero:' || e.code)
         WHEN e.external_source = 'plaid' THEN COALESCE(e.qname, 'plaid:' || e.code)
+        WHEN e.external_source = 'netsuite' THEN COALESCE(e.qname, 'ns:' || e.code)
         -- A severed QuickBooks account turns native but keeps its stored
         -- qname (sever_synced_chart), so the graph keeps it too.
         WHEN e.source = 'native' AND e.qname LIKE 'qb:%' THEN e.qname

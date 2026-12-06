@@ -52,6 +52,8 @@ ELEMENT_SOURCE_VALUES: tuple[str, ...] = (
   "rs-driver",
   "cm",
   "linked",
+  # Fork-only: the NetSuite adapter's chart (migration ns0001).
+  "netsuite",
 )
 
 # Seeded into every library but left off every listing: cm's two posting-role

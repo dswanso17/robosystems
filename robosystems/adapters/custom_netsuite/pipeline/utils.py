@@ -31,6 +31,20 @@ RAW_TABLES: dict[str, tuple[str, ...]] = {
 }
 
 
+DBT_PROJECT_DIR = Path(__file__).resolve().parents[1] / "dbt"
+
+# dbt ledger tables the loader reads, plus the entity's own row.
+NS_LEDGER_TABLES = [
+  "elements",
+  "agents",
+  "transactions",
+  "entries",
+  "line_items",
+  "dimensions",
+  "company_info",
+]
+
+
 def get_pipeline_work_dir(graph_id: str) -> Path:
   """Deterministic per-graph directory the pipeline's assets share in place
   of a Dagster IO manager."""
