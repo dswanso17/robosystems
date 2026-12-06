@@ -11,6 +11,7 @@ from robosystems.adapters.custom_netsuite.client.auth import (
   M2MCredentials,
   NetSuiteAuthError,
   TbaCredentials,
+  credentials_from_bundle,
 )
 
 __all__ = [
@@ -22,4 +23,5 @@ __all__ = [
   "NetSuiteRequestError",
   "NetSuiteUnavailableError",
   "TbaCredentials",
+  "credentials_from_bundle",
 ]

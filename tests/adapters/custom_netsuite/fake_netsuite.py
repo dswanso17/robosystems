@@ -3,9 +3,10 @@
 It checks every request the way NetSuite would: a TBA signature recomputed
 here independently of the client's signer (with nonce replay refused), or a
 bearer token it issued itself from a verified client-credentials assertion.
-It serves SuiteQL pages, record GETs, creates and ``eid:`` upserts, and plays
-back scripted failures (401, 429 with ``Retry-After``, 5xx, dropped
-connections). Every payload is synthetic.
+It serves SuiteQL pages (canned, or run against synthetic tables: see
+``fake_suiteql``), record GETs, creates and ``eid:`` upserts, and plays back
+scripted failures (401, 429 with ``Retry-After``, 5xx, dropped connections).
+Every payload is synthetic.
 """
 
 from __future__ import annotations
@@ -22,6 +23,8 @@ from urllib.parse import parse_qsl, quote, unquote, urlsplit
 
 import httpx
 import jwt
+
+from tests.adapters.custom_netsuite.fake_suiteql import FakeSuiteQL, SuiteQLError
 
 _UNRESERVED = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~"
 _OAUTH_FIELD = re.compile(r'(\w+)="([^"]*)"')
@@ -84,6 +87,8 @@ class FakeNetSuite:
   m2m: M2MRegistration | None = None
   # Exact SuiteQL text -> every row it returns, paged by the request.
   suiteql_results: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
+  # Any other query runs against these synthetic tables, when given.
+  suiteql_db: FakeSuiteQL | None = None
   records: dict[tuple[str, str], dict[str, Any]] = field(default_factory=dict)
   requests: list[httpx.Request] = field(default_factory=list)
   issued_tokens: list[str] = field(default_factory=list)
@@ -246,9 +251,15 @@ class FakeNetSuite:
     limit = int(params.get("limit", "1000"))
     offset = int(params.get("offset", "0"))
     sql = json.loads(request.content)["q"]
-    if sql not in self.suiteql_results:
+    if sql in self.suiteql_results:
+      rows = self.suiteql_results[sql]
+    elif self.suiteql_db is not None:
+      try:
+        rows = self.suiteql_db.run(sql)
+      except SuiteQLError as exc:
+        return _error(400, "INVALID_SEARCH", f"Invalid search query: {exc}")
+    else:
       return _error(400, "INVALID_SEARCH", f"Invalid search query: {sql}")
-    rows = self.suiteql_results[sql]
     page = rows[offset : offset + limit]
     return httpx.Response(
       200,

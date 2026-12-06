@@ -26,7 +26,7 @@ import re
 import secrets
 import string
 import time
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from typing import Any, Protocol
 from urllib.parse import quote, urlsplit
 
@@ -342,6 +342,53 @@ class M2MCredentials:
       f"HTTP {response.status_code} {error or ''}".strip(),
       recoverable=recoverable,
       code=error,
+    )
+
+
+_M2M_FIELDS = ("client_id", "certificate_id", "private_key")
+_TBA_FIELDS = ("consumer_key", "consumer_secret", "token_id", "token_secret")
+
+
+def credentials_from_bundle(
+  account_id: str, bundle: Mapping[str, Any]
+) -> TbaCredentials | M2MCredentials:
+  """The credential source a connection's stored bundle describes.
+
+  ``auth_type`` is ``m2m`` (the default: Oracle accepts no new TBA
+  integrations from 2027.1) or ``tba``. Errors name missing fields, never
+  values.
+  """
+  auth_type = str(bundle.get("auth_type") or "m2m").lower()
+  if auth_type == "m2m":
+    _require(bundle, _M2M_FIELDS, auth_type)
+    scopes = bundle.get("scopes") or ("rest_webservices",)
+    if isinstance(scopes, str):
+      scopes = scopes.replace(",", " ").split()
+    return M2MCredentials(
+      account_id,
+      client_id=str(bundle["client_id"]),
+      certificate_id=str(bundle["certificate_id"]),
+      private_key=str(bundle["private_key"]),
+      scopes=tuple(scopes),
+      algorithm=str(bundle.get("algorithm") or "PS256"),
+    )
+  if auth_type == "tba":
+    _require(bundle, _TBA_FIELDS, auth_type)
+    return TbaCredentials(
+      account_id,
+      consumer_key=str(bundle["consumer_key"]),
+      consumer_secret=str(bundle["consumer_secret"]),
+      token_id=str(bundle["token_id"]),
+      token_secret=str(bundle["token_secret"]),
+    )
+  raise ValueError(f"Unknown NetSuite auth_type {auth_type!r}; use m2m or tba")
+
+
+def _require(bundle: Mapping[str, Any], fields: Sequence[str], auth_type: str) -> None:
+  missing = [name for name in fields if not bundle.get(name)]
+  if missing:
+    raise ValueError(
+      f"NetSuite {auth_type} credentials are missing: {', '.join(missing)}"
     )
 
 
