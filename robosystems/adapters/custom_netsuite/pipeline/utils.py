@@ -45,10 +45,11 @@ NS_LEDGER_TABLES = [
 ]
 
 
-def get_pipeline_work_dir(graph_id: str) -> Path:
-  """Deterministic per-graph directory the pipeline's assets share in place
-  of a Dagster IO manager."""
-  base = Path(tempfile.gettempdir()) / "ns_pipeline" / graph_id
+def get_pipeline_work_dir(graph_id: str, connection_id: str) -> Path:
+  """Deterministic per-connection directory the pipeline's assets share in
+  place of a Dagster IO manager. Per connection, not per graph, so two
+  companies syncing into one graph never write over each other's extract."""
+  base = Path(tempfile.gettempdir()) / "ns_pipeline" / graph_id / connection_id
   base.mkdir(parents=True, exist_ok=True)
   return base
 

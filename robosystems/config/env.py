@@ -664,6 +664,13 @@ class EnvConfig:
     get_parameter_value("CONNECTION_PLAID_ENABLED", "false").lower() == "true",
   )
 
+  # Fork-only: NetSuite general ledger (adapters/custom_netsuite). Credentials
+  # are the deployment's own, from the NETSUITE_* secrets below.
+  CONNECTION_NETSUITE_ENABLED = get_bool_env(
+    "CONNECTION_NETSUITE_ENABLED",
+    get_parameter_value("CONNECTION_NETSUITE_ENABLED", "false").lower() == "true",
+  )
+
   # When False the nightly SEC pipeline still wakes and health-gates the shared
   # master but never parks it back to 0 (keeps a reserved-instance master busy).
   SHARED_MASTER_PARKING_ENABLED = get_bool_env(
@@ -989,6 +996,19 @@ class EnvConfig:
   PLAID_CLIENT_ID = get_secret_value("PLAID_CLIENT_ID", "")
   PLAID_SECRET = get_secret_value("PLAID_SECRET", "")
   PLAID_ENVIRONMENT = get_secret_value("PLAID_ENVIRONMENT", "sandbox")
+
+  # NetSuite (fork-only): the integration record and credentials of the one
+  # account this deployment connects. NETSUITE_AUTH_TYPE is m2m (OAuth 2.0
+  # client credentials, the default) or tba. NETSUITE_PRIVATE_KEY is the PEM;
+  # literal "\n" sequences are read as newlines so it fits on one .env line.
+  NETSUITE_AUTH_TYPE = get_secret_value("NETSUITE_AUTH_TYPE", "m2m")
+  NETSUITE_CLIENT_ID = get_secret_value("NETSUITE_CLIENT_ID", "")
+  NETSUITE_CERTIFICATE_ID = get_secret_value("NETSUITE_CERTIFICATE_ID", "")
+  NETSUITE_PRIVATE_KEY = get_secret_value("NETSUITE_PRIVATE_KEY", "")
+  NETSUITE_CONSUMER_KEY = get_secret_value("NETSUITE_CONSUMER_KEY", "")
+  NETSUITE_CONSUMER_SECRET = get_secret_value("NETSUITE_CONSUMER_SECRET", "")
+  NETSUITE_TOKEN_ID = get_secret_value("NETSUITE_TOKEN_ID", "")
+  NETSUITE_TOKEN_SECRET = get_secret_value("NETSUITE_TOKEN_SECRET", "")
 
   # SEC
   SEC_GOV_USER_AGENT = get_secret_value(

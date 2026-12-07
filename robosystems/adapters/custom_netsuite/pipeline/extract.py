@@ -27,6 +27,7 @@ from robosystems.adapters.custom_netsuite.client import (
   credentials_from_bundle,
 )
 from robosystems.adapters.custom_netsuite.client.suiteql import chunks, iter_keyset
+from robosystems.adapters.custom_netsuite.credentials import resolve_bundle
 from robosystems.logger import logger
 
 from .changes import (
@@ -347,7 +348,7 @@ def _run_ns_extract(
     creds = ConnectionCredentials.get_by_connection_id(config.connection_id, session)
     if not creds:
       raise ValueError(f"No credentials found for connection {config.connection_id}")
-    bundle = creds.get_credentials()
+    stored = creds.get_credentials()
     connection = Connection.get_by_id(config.connection_id, session)
     watermark = connection.last_cdc_watermark if connection is not None else None
     account_id = config.account_id or (
@@ -362,7 +363,8 @@ def _run_ns_extract(
     f"connection={config.connection_id}, account={account_id}, "
     f"full_rebuild={config.full_rebuild}"
   )
-  extract_dir = get_pipeline_work_dir(config.graph_id) / "extract"
+  extract_dir = get_pipeline_work_dir(config.graph_id, config.connection_id) / "extract"
+  bundle = resolve_bundle(stored)
   with NetSuiteClient(credentials_from_bundle(account_id, bundle)) as client:
     result = run_extract(
       client,

@@ -108,7 +108,7 @@ def _run_ns_transform(
   context: AssetExecutionContext,
   config: NetSuiteSyncConfig,
 ) -> MaterializeResult:
-  work_dir = get_pipeline_work_dir(config.graph_id)
+  work_dir = get_pipeline_work_dir(config.graph_id, config.connection_id)
   duckdb_path = work_dir / "netsuite.duckdb"
   context.log.info(f"Transform: extract_dir={work_dir / 'extract'}")
   counts = run_dbt(

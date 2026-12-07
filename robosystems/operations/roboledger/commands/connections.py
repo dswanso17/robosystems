@@ -10,7 +10,8 @@ from sqlalchemy.orm import Session
 
 from robosystems.models.extensions import Element, Entity
 
-SEVERABLE_SOURCES: frozenset[str] = frozenset({"quickbooks"})
+# Fork-only: "netsuite" (adapters/custom_netsuite) is a synced ledger too.
+SEVERABLE_SOURCES: frozenset[str] = frozenset({"quickbooks", "netsuite"})
 
 
 def sever_synced_chart(

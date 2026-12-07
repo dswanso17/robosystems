@@ -49,7 +49,7 @@ def _run_ns_load(
 ) -> MaterializeResult:
   from robosystems.operations.extensions.loader import OLTPLoader
 
-  work_dir = get_pipeline_work_dir(config.graph_id)
+  work_dir = get_pipeline_work_dir(config.graph_id, config.connection_id)
   duckdb_path = work_dir / "netsuite.duckdb"
   context.log.info(
     f"Loading NetSuite data for graph={config.graph_id}, duckdb={duckdb_path}"
@@ -141,7 +141,9 @@ def _run_ns_load(
 
 
 def _apply_changes(context: AssetExecutionContext, config: NetSuiteSyncConfig) -> dict:
-  plan = read_plan(get_pipeline_work_dir(config.graph_id) / "extract")
+  plan = read_plan(
+    get_pipeline_work_dir(config.graph_id, config.connection_id) / "extract"
+  )
   if plan is None:
     return {"checked": False, "reason": "no_plan"}
   summary: dict = {
@@ -324,7 +326,7 @@ def _bootstrap_fiscal_calendar_if_needed(
 
       closed_through = previous_period(previous_period(current))
       start_month = fiscal_year_start_month(
-        get_pipeline_work_dir(config.graph_id) / "extract"
+        get_pipeline_work_dir(config.graph_id, config.connection_id) / "extract"
       )
       service.initialize(
         session,

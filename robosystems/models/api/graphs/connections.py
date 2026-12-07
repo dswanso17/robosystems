@@ -15,7 +15,7 @@ from pydantic import (
 )
 
 # Provider types
-ProviderType = Literal["quickbooks", "external", "mercury", "plaid"]
+ProviderType = Literal["quickbooks", "external", "mercury", "plaid", "netsuite"]
 
 # Source names an external connection can never claim: platform-emitted
 # values, platform adapter providers (current and reserved), and the
@@ -26,6 +26,7 @@ RESERVED_SOURCE_NAMES = frozenset(
     "system",
     "schedule",
     "quickbooks",
+    "netsuite",
     "mercury",
     "xero",
     "plaid",
@@ -56,6 +57,44 @@ class QuickBooksConnectionConfig(BaseModel):
   # Config will be populated after OAuth completion
   realm_id: str | None = Field(None, description="QuickBooks Realm ID")
   refresh_token: str | None = Field(None, description="OAuth refresh token")
+
+
+class NetSuiteConnectionConfig(BaseModel):
+  """NetSuite connection configuration (fork-only).
+
+  NetSuite keeps the group parent's books, as QuickBooks does, but has no
+  browser authorization: the deployment's own integration credentials (the
+  `NETSUITE_*` secrets) are proven against the account when the connection
+  is created, and it is connected at once in `shadow`. No secret travels in
+  this request.
+  """
+
+  account_id: str = Field(
+    ...,
+    min_length=1,
+    max_length=64,
+    pattern=r"^[A-Za-z0-9_-]+$",
+    description=(
+      "The NetSuite account id, as in the account's URLs (a sandbox's ends "
+      "in `_SB1`, or `-sb1` in a host name)."
+    ),
+  )
+  subsidiary_id: str | None = Field(
+    None,
+    pattern=r"^[0-9]+$",
+    description=(
+      "OneWorld: the internal id of the one subsidiary to load. Omit to load "
+      "every non-elimination subsidiary, which must all keep USD books."
+    ),
+  )
+  accounting_book_id: str | None = Field(
+    None,
+    pattern=r"^[0-9]+$",
+    description=(
+      "Multi-Book Accounting: the internal id of the book to load. Omit on "
+      "an account with one book."
+    ),
+  )
 
 
 class MercuryConnectionConfig(BaseModel):
@@ -205,9 +244,14 @@ class CreateConnectionRequest(ConnectionBase):
   external_config: ExternalConnectionConfig | None = None
   mercury_config: MercuryConnectionConfig | None = None
   plaid_config: PlaidConnectionConfig | None = None
+  netsuite_config: NetSuiteConnectionConfig | None = None
 
   @field_validator(
-    "quickbooks_config", "external_config", "mercury_config", "plaid_config"
+    "quickbooks_config",
+    "external_config",
+    "mercury_config",
+    "plaid_config",
+    "netsuite_config",
   )
   @classmethod
   def validate_provider_config(
@@ -216,6 +260,7 @@ class CreateConnectionRequest(ConnectionBase):
     | ExternalConnectionConfig
     | MercuryConnectionConfig
     | PlaidConnectionConfig
+    | NetSuiteConnectionConfig
     | None,
     info: ValidationInfo,
   ) -> (
@@ -223,6 +268,7 @@ class CreateConnectionRequest(ConnectionBase):
     | ExternalConnectionConfig
     | MercuryConnectionConfig
     | PlaidConnectionConfig
+    | NetSuiteConnectionConfig
     | None
   ):
     """Ensure only the matching provider config is provided.
@@ -239,6 +285,7 @@ class CreateConnectionRequest(ConnectionBase):
       "external_config": "external",
       "mercury_config": "mercury",
       "plaid_config": "plaid",
+      "netsuite_config": "netsuite",
     }
     optional_for = {"mercury", "plaid"}
 
