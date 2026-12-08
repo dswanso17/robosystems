@@ -84,7 +84,7 @@ class TestPlanFile:
       watermark="2026-11-29 06:30:00",
       next_watermark="2026-12-04 22:05:00",
       deletions_checked=True,
-      deletions=[{"id": "107", "type": "Journal Entry", "deleted_at": "x"}],
+      deletions=[{"id": "107", "type": "JOURNALENTRY", "deleted_at": "x"}],
       voids=[{"id": "103", "type": "CustInvc", "last_modified": "y"}],
     )
     write_plan(tmp_path / "extract", plan)

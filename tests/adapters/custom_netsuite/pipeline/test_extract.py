@@ -141,8 +141,8 @@ class TestWindows:
     # From a day before the watermark; the October deletion is older, and
     # the deleted customer 104 shares its id with a live transaction.
     assert plan.deletions == [
-      {"id": "107", "type": "Journal Entry", "deleted_at": "2026-12-02 08:00:00"},
-      {"id": "12", "type": "Customer", "deleted_at": "2026-12-03 14:00:00"},
+      {"id": "107", "type": "JOURNALENTRY", "deleted_at": "2026-12-02 08:00:00"},
+      {"id": "12", "type": "CUSTOMER", "deleted_at": "2026-12-03 14:00:00"},
     ]
 
   def test_since_date(self, books, tba_client, extract_dir):

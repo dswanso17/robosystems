@@ -167,16 +167,25 @@ class NetSuiteClient:
     return _json_object(response)
 
   def upsert_record(
-    self, record_type: str, external_id: str, body: dict[str, Any]
+    self,
+    record_type: str,
+    external_id: str,
+    body: dict[str, Any],
+    *,
+    replace: Sequence[str] = (),
   ) -> str | None:
     """Create or update the record keyed by ``external_id``
     (``PUT .../{type}/eid:{external_id}``). Safe to repeat. Returns the
-    internal id from the ``Location`` header, when NetSuite sends one."""
+    internal id from the ``Location`` header, when NetSuite sends one.
+
+    ``replace`` names sublists whose lines the body replaces outright; without
+    it, an update merges the body's lines into the ones the record holds."""
     if not external_id:
       raise ValueError("upsert needs an external id")
     response = self._request(
       "PUT",
       self._record_url(record_type, f"eid:{external_id}"),
+      query=[("replace", ",".join(replace))] if replace else [],
       json_body=body,
       idempotent=True,
     )

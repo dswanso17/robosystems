@@ -168,7 +168,7 @@ class TestChanges:
     _sync(build())
     plan = ChangePlan(
       mode="modified",
-      deletions=[{"id": "102", "type": "Journal Entry", "deleted_at": "x"}],
+      deletions=[{"id": "102", "type": "JOURNALENTRY", "deleted_at": "x"}],
       voids=[
         {"id": "104", "type": "CustPymt", "last_modified": "y", "reversed": False},
         # Voided by a reversing journal: its reversal is its own transaction.

@@ -1301,9 +1301,14 @@ class OLTPLoader:
     # never inserted or dispatched again; an edit made to it in QuickBooks is
     # flagged on the event that published it.
     cross_source_external_ids: dict[str, str] = {}
-    if source == "quickbooks":
+    if source in _ROUND_TRIP_SOURCES:
       cross_source_external_ids = _match_round_trips(
-        session, txns_by_ext, connection_id=connection_id, now=now, out=out
+        session,
+        txns_by_ext,
+        connection_id=connection_id,
+        now=now,
+        out=out,
+        source=source,
       )
       for ext_id in sorted(cross_source_external_ids):
         copy = existing.get(ext_id)
@@ -2279,19 +2284,35 @@ def _round_trip_update(
   return meta, change
 
 
+# Fork-only: sources whose sync brings back the entries we wrote to them.
+_ROUND_TRIP_SOURCES = frozenset({"quickbooks", "netsuite"})
+
+
 def _match_round_trips(
-  session, txns_by_ext: dict[str, dict], *, connection_id, now, out
+  session,
+  txns_by_ext: dict[str, dict],
+  *,
+  connection_id,
+  now,
+  out,
+  source: str = "quickbooks",
 ) -> dict[str, str]:
   """Recognise incoming QB ids that are our own write-back: ``{qb_id: event_id}``.
 
   The scan is unlocked; only an event that needs a write (its first
   confirmation, an edit made in QuickBooks, or one reverted) is locked and
   re-read before the write, so a steady-state sync never holds its row.
+
+  Fork-only: an event names the ledger it wrote to in ``published_to`` when
+  that is not QuickBooks. Each source matches only its own writes, and a
+  NetSuite id (a bare internal id, unique only within one account) only
+  against writes sent through this connection.
   """
-  from sqlalchemy import Text, cast, func
+  from sqlalchemy import Text, and_, cast, func
   from sqlalchemy.dialects.postgresql import ARRAY
 
   from robosystems.models.extensions.roboledger.event import Event
+  from robosystems.operations.event_block.qb_writeback import PUBLISHED_TO_KEY
 
   incoming = set(txns_by_ext)
   origin_by_qb: dict[str, str] = {}
@@ -2299,7 +2320,15 @@ def _match_round_trips(
   names_incoming = func.string_to_array(
     Event.metadata_["qb_external_id"].astext, ","
   ).op("&&")(cast(sorted(incoming), ARRAY(Text)))
-  for event in session.query(Event).filter(names_incoming).all():
+  published_to = Event.metadata_[PUBLISHED_TO_KEY].astext
+  if source == "quickbooks":
+    written_here = published_to.is_(None)
+  else:
+    written_here = and_(
+      published_to == source,
+      Event.metadata_[("routed_via", "connection_id")].astext == str(connection_id),
+    )
+  for event in session.query(Event).filter(names_incoming, written_here).all():
     ids = {
       q for q in str((event.metadata_ or {}).get("qb_external_id")).split(",") if q
     }

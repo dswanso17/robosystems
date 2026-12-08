@@ -170,10 +170,16 @@ class ApplyResult:
   unmatched: int = 0
   # Voids by reversing journal: the reversal is its own transaction.
   reversed_upstream: int = 0
+  # Journals RoboLedger wrote to NetSuite that were deleted or zero-voided there.
+  published_deleted: int = 0
 
 
 def apply_changes(
-  session: Session, plan: ChangePlan, *, now: datetime | None = None
+  session: Session,
+  plan: ChangePlan,
+  *,
+  now: datetime | None = None,
+  connection_id: str | None = None,
 ) -> ApplyResult:
   """Retract what NetSuite deleted or voided, after the load's upsert, by
   the event's status, the way QuickBooks' deletions are retracted.
@@ -183,6 +189,11 @@ def apply_changes(
   retracted, or already carrying this change, is left as it is, so a plan
   applied twice applies once. A transaction's internal id is its event's
   external id: NetSuite numbers every transaction type from one sequence.
+
+  With ``connection_id``, a journal that write-back sent through that
+  connection and NetSuite then deleted, or voided without a reversing
+  journal, is retracted on the event that published it, which records the
+  journal's internal id (see `custom_netsuite.writeback`).
   """
   from robosystems.adapters.quickbooks.pipeline.cdc import CdcApplyResult, _retract
 
@@ -199,6 +210,30 @@ def apply_changes(
   if not reasons:
     return result
 
+  applied = CdcApplyResult()
+  published_hits: set[str] = set()
+  if connection_id:
+    for event in _published_here(session, connection_id):
+      recorded = {
+        part
+        for part in str((event.metadata_ or {}).get("qb_external_id") or "").split(",")
+        if part
+      }
+      hit = sorted(recorded & set(reasons), key=int)
+      if not hit:
+        continue
+      published_hits.update(hit)
+      before = applied.voided + applied.flagged
+      _retract(
+        event,
+        hit,
+        applied,
+        stamp=stamp,
+        published=True,
+        void_reason=reasons[hit[0]],
+      )
+      result.published_deleted += applied.voided + applied.flagged - before
+
   events = (
     session.execute(
       select(Event)
@@ -209,7 +244,6 @@ def apply_changes(
     .scalars()
     .all()
   )
-  applied = CdcApplyResult()
   for event in events:
     ext_id = str(event.external_id)
     _retract(
@@ -224,12 +258,38 @@ def apply_changes(
   result.flagged = applied.flagged
   result.skipped = applied.skipped
   result.already_applied = applied.already_applied
-  result.unmatched = len(reasons) - len(events)
+  result.unmatched = len(set(reasons) - published_hits) - len(events)
   session.flush()
   logger.info(
     f"NetSuite changes applied: {result.voided} voided, {result.flagged} flagged, "
     f"{result.already_applied} already applied, {result.skipped} already "
     f"retracted, {result.unmatched} never synced, {result.reversed_upstream} "
-    "reversed by journal"
+    f"reversed by journal, {result.published_deleted} written-back journal(s) "
+    "deleted"
   )
   return result
+
+
+def _published_here(session: Session, connection_id: str) -> list[Event]:
+  """Events whose entries write-back sent to NetSuite through this
+  connection; each records the internal ids NetSuite gave them."""
+  from robosystems.operations.event_block.qb_writeback import PUBLISHED_TO_KEY
+  from robosystems.operations.roboledger.fiscal_calendar.qb_writeback import (
+    WRITEBACK_EVENT_SOURCES,
+  )
+
+  return list(
+    session.execute(
+      select(Event)
+      .where(
+        Event.source.in_(WRITEBACK_EVENT_SOURCES),
+        Event.metadata_[PUBLISHED_TO_KEY].astext == SOURCE,
+        Event.metadata_[("routed_via", "connection_id")].astext == connection_id,
+        Event.metadata_["qb_external_id"].astext.isnot(None),
+      )
+      .order_by(Event.id)
+      .with_for_update()
+    )
+    .scalars()
+    .all()
+  )

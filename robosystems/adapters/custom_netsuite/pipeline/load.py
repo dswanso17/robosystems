@@ -159,7 +159,7 @@ def _apply_changes(context: AssetExecutionContext, config: NetSuiteSyncConfig) -
   from robosystems.db.extensions import extensions_session
 
   with extensions_session(config.graph_id, statement_timeout_ms=None) as session:
-    applied = apply_changes(session, plan)
+    applied = apply_changes(session, plan, connection_id=config.connection_id)
   summary.update(asdict(applied))
   context.log.info(f"NetSuite changes: {summary}")
   return summary

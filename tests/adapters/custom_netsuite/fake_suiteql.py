@@ -497,11 +497,14 @@ TABLES: dict[str, tuple[tuple[str, ...], list[Row]]] = {
   "deletedrecord": (
     ("recordid", "type", "deleteddate", "name"),
     [
-      (90, "Journal Entry", "2026-10-01 09:00:00", "JE-0"),
-      (107, "Journal Entry", "2026-12-02 08:00:00", "JE-7"),
-      (12, "Customer", "2026-12-03 14:00:00", "C-102"),
+      (90, "JOURNALENTRY", "2026-10-01 09:00:00", "JE-0"),
+      (107, "JOURNALENTRY", "2026-12-02 08:00:00", "JE-7"),
+      (12, "CUSTOMER", "2026-12-03 14:00:00", "C-102"),
       # A customer whose id a live transaction also holds.
-      (104, "Customer", "2026-12-03 15:00:00", "C-104"),
+      (104, "CUSTOMER", "2026-12-03 15:00:00", "C-104"),
+      # NetSuite also answers one row per record type with nothing deleted:
+      # no id and no date.
+      (None, "INVOICE", None, None),
     ],
   ),
 }
