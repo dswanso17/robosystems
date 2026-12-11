@@ -62,9 +62,14 @@ On a OneWorld account the sync loads the subsidiary named by `subsidiary_id`, or
 
 ## Deletions and Voids
 
-A modified-since read cannot see a deleted transaction. The sync reads NetSuite's `deletedrecord` table for those, and retracts what it loaded before, as QuickBooks deletions are retracted. A failure to read `deletedrecord` (a role without access to it, for instance) is recorded on the sync's change plan and does not fail the sync.
+A modified-since read cannot see a deleted transaction. The sync reads NetSuite's `deletedrecord` table for those, and what happens next depends on the RoboLedger event the transaction became:
 
-A voided transaction keeps its row in NetSuite and arrives with `voided = 'T'`. The sync retracts it the same way.
+- **Not yet posted:** the event is voided.
+- **Posted:** every transaction a sync loaded is posted (NetSuite had already posted it), and so is an entry RoboLedger wrote back once NetSuite accepted it. A posted event is not changed. It is flagged as a [reconciling item](QuickBooks-Sync-and-Write-Policy.md#reconciling-items), with the deletion as its incoming payload, and stays posted until someone resolves it; accepting the deletion reverses the entry. The sync's change plan counts these as `flagged`, and a written-back entry also as `published_deleted`.
+
+A failure to read `deletedrecord` (a role without **Deleted Records** permission, for instance) is recorded on the change plan and does not fail the sync.
+
+A voided transaction keeps its row in NetSuite and arrives with `voided = 'T'`. It is handled the same way as a deletion.
 
 ## Write Policy
 
@@ -89,6 +94,7 @@ With `qb_authoritative`, RoboLedger-drafted entries go through the same outbox a
 - **Only accounts this connection synced can be posted to.** A line whose element did not come from this NetSuite connection is refused before anything is sent.
 - **NetSuite's own approval is respected.** The request never sets `approved`. On an account that requires journal entry approval, the journal waits as *Pending Approval* (not posting) and follows NetSuite's routing; it reaches the mirror when it posts.
 - **Round trips are recognized.** The journal's internal id is recorded on the entry, so when the next sync brings the journal back it is matched to the entry rather than loaded twice.
+- **A written-back journal deleted in NetSuite** is caught by the next sync and flagged as a reconciling item on the entry that wrote it (see [Deletions and Voids](#deletions-and-voids)).
 
 A refused write lands on the event as `metadata.last_outbound_error`, as it does for QuickBooks.
 
