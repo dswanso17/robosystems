@@ -24,10 +24,9 @@ from robosystems.adapters.custom_netsuite.client import (
   NetSuiteClient,
   NetSuiteError,
   NetSuiteRequestError,
-  credentials_from_bundle,
 )
 from robosystems.adapters.custom_netsuite.client.suiteql import chunks, iter_keyset
-from robosystems.adapters.custom_netsuite.credentials import resolve_bundle
+from robosystems.adapters.custom_netsuite.credentials import credential_source_for
 from robosystems.logger import logger
 
 from .changes import (
@@ -364,8 +363,10 @@ def _run_ns_extract(
     f"full_rebuild={config.full_rebuild}"
   )
   extract_dir = get_pipeline_work_dir(config.graph_id, config.connection_id) / "extract"
-  bundle = resolve_bundle(stored)
-  with NetSuiteClient(credentials_from_bundle(account_id, bundle)) as client:
+  credentials = credential_source_for(
+    account_id, stored, connection_id=config.connection_id
+  )
+  with NetSuiteClient(credentials) as client:
     result = run_extract(
       client,
       config,

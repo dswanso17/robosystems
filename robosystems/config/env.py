@@ -665,7 +665,7 @@ class EnvConfig:
   )
 
   # Fork-only: NetSuite general ledger (adapters/custom_netsuite). Credentials
-  # are the deployment's own, from the NETSUITE_* secrets below.
+  # are a user's sign-in, or the deployment's own NETSUITE_* secrets below.
   CONNECTION_NETSUITE_ENABLED = get_bool_env(
     "CONNECTION_NETSUITE_ENABLED",
     get_parameter_value("CONNECTION_NETSUITE_ENABLED", "false").lower() == "true",
@@ -1009,6 +1009,9 @@ class EnvConfig:
   NETSUITE_CONSUMER_SECRET = get_secret_value("NETSUITE_CONSUMER_SECRET", "")
   NETSUITE_TOKEN_ID = get_secret_value("NETSUITE_TOKEN_ID", "")
   NETSUITE_TOKEN_SECRET = get_secret_value("NETSUITE_TOKEN_SECRET", "")
+  # The integration record's client id for user sign-in (authorization code
+  # grant, public client with PKCE). Not a secret: a public client has none.
+  NETSUITE_OAUTH_CLIENT_ID = get_secret_value("NETSUITE_OAUTH_CLIENT_ID", "")
 
   # SEC
   SEC_GOV_USER_AGENT = get_secret_value(

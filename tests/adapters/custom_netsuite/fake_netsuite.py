@@ -2,7 +2,9 @@
 
 It checks every request the way NetSuite would: a TBA signature recomputed
 here independently of the client's signer (with nonce replay refused), or a
-bearer token it issued itself from a verified client-credentials assertion.
+bearer token it issued itself (from a verified client-credentials assertion,
+or a PKCE-checked authorization code and single-use refresh tokens for a
+public client).
 It serves SuiteQL pages (canned, or run against synthetic tables: see
 ``fake_suiteql``), record GETs, creates and ``eid:`` upserts, and plays back
 scripted failures (401, 429 with ``Retry-After``, 5xx, dropped connections).
@@ -16,6 +18,7 @@ import hashlib
 import hmac
 import json
 import re
+import secrets
 from collections import deque
 from dataclasses import dataclass, field
 from typing import Any
@@ -29,6 +32,8 @@ from tests.adapters.custom_netsuite.fake_suiteql import FakeSuiteQL, SuiteQLErro
 _UNRESERVED = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~"
 _OAUTH_FIELD = re.compile(r'(\w+)="([^"]*)"')
 _TOKEN_PATH = "/services/rest/auth/oauth2/v1/token"
+_REVOKE_PATH = "/services/rest/auth/oauth2/v1/revoke"
+_AUTHORIZE_PATH = "/app/login/oauth2/authorize.nl"
 _SUITEQL_PATH = "/services/rest/query/v1/suiteql"
 _RECORD_PATH = re.compile(r"^/services/rest/record/v1/([^/]+)(?:/([^/]+))?$")
 
@@ -74,6 +79,16 @@ class M2MRegistration:
 
 
 @dataclass
+class PublicClient:
+  """An integration record with Authorization Code Grant and Public Client
+  ticked. ``rotate``: a public client's refresh token is single use."""
+
+  client_id: str
+  redirect_uri: str
+  rotate: bool = True
+
+
+@dataclass
 class Scripted:
   path: str
   response: httpx.Response | None
@@ -85,17 +100,25 @@ class FakeNetSuite:
   account_id: str
   tba: TbaSecrets | None = None
   m2m: M2MRegistration | None = None
+  public_client: PublicClient | None = None
   # Exact SuiteQL text -> every row it returns, paged by the request.
   suiteql_results: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
   # Any other query runs against these synthetic tables, when given.
   suiteql_db: FakeSuiteQL | None = None
   records: dict[tuple[str, str], dict[str, Any]] = field(default_factory=dict)
+  # Record type -> body fields a write must carry, as on a OneWorld account
+  # (a journal without a subsidiary is refused).
+  required_fields: dict[str, tuple[str, ...]] = field(default_factory=dict)
   requests: list[httpx.Request] = field(default_factory=list)
   issued_tokens: list[str] = field(default_factory=list)
   _scripted: deque[Scripted] = field(default_factory=deque)
   _seen_nonces: set[str] = field(default_factory=set)
   _next_id: int = 100
   _tokens_minted: int = 0
+  # Authorization code -> (PKCE challenge, redirect URI).
+  _codes: dict[str, tuple[str, str]] = field(default_factory=dict)
+  live_refresh_tokens: set[str] = field(default_factory=set)
+  revoked: list[str] = field(default_factory=list)
 
   @property
   def realm(self) -> str:
@@ -127,6 +150,29 @@ class FakeNetSuite:
   def revoke_tokens(self) -> None:
     self.issued_tokens.clear()
 
+  def sign_in(self, authorize_url: str) -> str:
+    """A user signing in at ``authorize_url`` and consenting: checks it as
+    NetSuite would and returns the code the redirect carries."""
+    assert self.public_client is not None, "no integration record for sign-in"
+    parts = urlsplit(authorize_url)
+    host = self.host.replace(".suitetalk.api.", ".app.")
+    assert parts.scheme == "https" and parts.hostname == host, parts
+    assert parts.path == _AUTHORIZE_PATH, parts.path
+    params = dict(parse_qsl(parts.query))
+    assert params["response_type"] == "code"
+    assert params["client_id"] == self.public_client.client_id
+    assert params["redirect_uri"] == self.public_client.redirect_uri
+    assert params["code_challenge_method"] == "S256"
+    assert 22 <= len(params["state"]) <= 1024
+    assert params["scope"]
+    code = f"code-{secrets.token_hex(8)}"
+    self._codes[code] = (params["code_challenge"], params["redirect_uri"])
+    return code
+
+  def expire_refresh_tokens(self) -> None:
+    """The integration record's refresh token validity has passed."""
+    self.live_refresh_tokens.clear()
+
   def calls(self, path_prefix: str) -> list[httpx.Request]:
     return [r for r in self.requests if r.url.path.startswith(path_prefix)]
 
@@ -146,6 +192,8 @@ class FakeNetSuite:
 
     if request.url.path == _TOKEN_PATH:
       return self._token(request)
+    if request.url.path == _REVOKE_PATH:
+      return self._revoke(request)
     if not self._authenticated(request):
       return invalid_login()
     if request.url.path == _SUITEQL_PATH:
@@ -201,10 +249,13 @@ class FakeNetSuite:
     return hmac.compare_digest(expected, fields.get("oauth_signature", ""))
 
   def _token(self, request: httpx.Request) -> httpx.Response:
+    form = dict(parse_qsl(request.content.decode()))
+    grant_type = form.get("grant_type")
+    if grant_type in ("authorization_code", "refresh_token"):
+      return self._public_token(request, form)
     if self.m2m is None:
       return httpx.Response(400, json={"error": "invalid_client"})
-    form = dict(parse_qsl(request.content.decode()))
-    if form.get("grant_type") != "client_credentials":
+    if grant_type != "client_credentials":
       return httpx.Response(400, json={"error": "unsupported_grant_type"})
     if (
       form.get("client_assertion_type")
@@ -239,6 +290,62 @@ class FakeNetSuite:
     return httpx.Response(
       200, json={"access_token": token, "expires_in": "3600", "token_type": "Bearer"}
     )
+
+  def _public_token(
+    self, request: httpx.Request, form: dict[str, str]
+  ) -> httpx.Response:
+    client = self.public_client
+    if (
+      client is None
+      or "Authorization" in request.headers
+      or form.get("client_id") != client.client_id
+    ):
+      return httpx.Response(401, json={"error": "invalid_client"})
+    if form["grant_type"] == "authorization_code":
+      issued = self._codes.pop(form.get("code", ""), None)
+      if issued is None:
+        return httpx.Response(400, json={"error": "invalid_grant"})
+      challenge, redirect_uri = issued
+      verifier = form.get("code_verifier", "")
+      digest = hashlib.sha256(verifier.encode()).digest()
+      expected = base64.urlsafe_b64encode(digest).rstrip(b"=").decode()
+      if form.get("redirect_uri") != redirect_uri or not hmac.compare_digest(
+        expected, challenge
+      ):
+        return httpx.Response(400, json={"error": "invalid_grant"})
+      return self._issue_pair()
+    refresh_token = form.get("refresh_token", "")
+    if refresh_token not in self.live_refresh_tokens:
+      return httpx.Response(400, json={"error": "invalid_grant"})
+    if not client.rotate:
+      return self._issue_pair(keep_refresh=refresh_token)
+    self.live_refresh_tokens.discard(refresh_token)
+    return self._issue_pair()
+
+  def _issue_pair(self, keep_refresh: str | None = None) -> httpx.Response:
+    self._tokens_minted += 1
+    access = f"access-{self._tokens_minted}"
+    self.issued_tokens.append(access)
+    body: dict[str, Any] = {
+      "access_token": access,
+      "expires_in": "3600",
+      "token_type": "bearer",
+    }
+    if keep_refresh is None:
+      refresh = f"refresh-{self._tokens_minted}"
+      self.live_refresh_tokens.add(refresh)
+      body["refresh_token"] = refresh
+    return httpx.Response(200, json=body)
+
+  def _revoke(self, request: httpx.Request) -> httpx.Response:
+    form = dict(parse_qsl(request.content.decode()))
+    client = self.public_client
+    if client is None or form.get("client_id") != client.client_id:
+      return httpx.Response(401, json={"error": "invalid_client"})
+    token = form.get("token", "")
+    self.live_refresh_tokens.discard(token)
+    self.revoked.append(token)
+    return httpx.Response(200)
 
   # Services
 
@@ -283,6 +390,9 @@ class FakeNetSuite:
         return _error(404, "NONEXISTENT_ID", f"Record {record_id} not found")
       return httpx.Response(200, json=self.records[key])
     body = json.loads(request.content or b"{}")
+    for name in self.required_fields.get(record_type, ()):
+      if request.method in ("POST", "PUT") and name not in body:
+        return _error(400, "FIELD_PARAM_REQD", f"Please enter a value for [{name}]")
     if request.method == "POST" and record_id is None:
       return self._store(record_type, None, body)
     if request.method == "PUT" and record_id and record_id.startswith("eid:"):

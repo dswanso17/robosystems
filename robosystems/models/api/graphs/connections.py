@@ -59,14 +59,45 @@ class QuickBooksConnectionConfig(BaseModel):
   refresh_token: str | None = Field(None, description="OAuth refresh token")
 
 
+# A NetSuite field's script id (``cseg_...``, ``custcol_...``, ``department``)
+# and a list value's internal id.
+NetSuiteFieldId = Annotated[
+  str, StringConstraints(pattern=r"^[A-Za-z][A-Za-z0-9_]{0,99}$")
+]
+NetSuiteInternalId = Annotated[str, StringConstraints(pattern=r"^[0-9]{1,18}$")]
+
+# Journal and line fields the write-back sets itself.
+_NETSUITE_WRITEBACK_FIELDS = frozenset(
+  {
+    "account",
+    "approved",
+    "credit",
+    "debit",
+    "externalid",
+    "id",
+    "line",
+    "memo",
+    "subsidiary",
+    "trandate",
+  }
+)
+
+
 class NetSuiteConnectionConfig(BaseModel):
   """NetSuite connection configuration (fork-only).
 
-  NetSuite keeps the group parent's books, as QuickBooks does, but has no
-  browser authorization: the deployment's own integration credentials (the
-  `NETSUITE_*` secrets) are proven against the account when the connection
-  is created, and it is connected at once in `shadow`. No secret travels in
-  this request.
+  NetSuite keeps the group parent's books, as QuickBooks does. With
+  `credential_source: oauth` (the default) the connection is created
+  `pending_oauth`: a user signs in to the account through `oauth/init` and
+  the callback, which stores that user's grant and starts the first sync.
+  With `env` the deployment's own integration credentials (the `NETSUITE_*`
+  secrets) are proven against the account at once and the connection is
+  `connected`. Either way it mirrors the books (`shadow`) until its write
+  policy is changed. No secret travels in this request.
+
+  `journal_fields` and `line_fields` give values for fields an account makes
+  mandatory (a department, a custom segment), sent on every journal the
+  write-back posts.
   """
 
   account_id: str = Field(
@@ -95,6 +126,53 @@ class NetSuiteConnectionConfig(BaseModel):
       "an account with one book."
     ),
   )
+  credential_source: Literal["oauth", "env"] = Field(
+    "oauth",
+    description=(
+      "`oauth`: a user signs in to NetSuite and consents (authorization code "
+      "grant with PKCE). `env`: this deployment's own `NETSUITE_*` "
+      "credentials."
+    ),
+  )
+  client_id: str | None = Field(
+    None,
+    min_length=1,
+    max_length=128,
+    description=(
+      "`oauth` only: the client id of the account's integration record, when "
+      "it is not the deployment's `NETSUITE_OAUTH_CLIENT_ID`. A public "
+      "client has no secret."
+    ),
+  )
+  journal_fields: dict[NetSuiteFieldId, NetSuiteInternalId] = Field(
+    default_factory=dict,
+    max_length=20,
+    description=(
+      "Write-back: list fields the account requires on every journal, as "
+      "field script id → internal id of the value (e.g. a mandatory "
+      "department or custom segment)."
+    ),
+  )
+  line_fields: dict[NetSuiteFieldId, NetSuiteInternalId] = Field(
+    default_factory=dict,
+    max_length=20,
+    description=(
+      "Write-back: list fields the account requires on every journal line, "
+      "as field script id → internal id of the value."
+    ),
+  )
+
+  @field_validator("journal_fields", "line_fields")
+  @classmethod
+  def validate_field_defaults(cls, v: dict[str, str]) -> dict[str, str]:
+    """The write-back sets the account, amounts, memo, date and subsidiary
+    itself; a default can't replace them."""
+    taken = sorted(name for name in v if name.lower() in _NETSUITE_WRITEBACK_FIELDS)
+    if taken:
+      raise ValueError(
+        f"{', '.join(taken)} is set by the write-back and can't have a default"
+      )
+    return v
 
 
 class MercuryConnectionConfig(BaseModel):

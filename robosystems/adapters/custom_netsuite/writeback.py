@@ -30,15 +30,17 @@ from typing import Any
 
 from sqlalchemy.orm import Session
 
+from robosystems.adapters.custom_netsuite import queries
 from robosystems.adapters.custom_netsuite.client import (
   NetSuiteAuthError,
   NetSuiteClient,
   NetSuiteError,
+  NetSuiteRequestError,
   NetSuiteUnavailableError,
-  credentials_from_bundle,
 )
 from robosystems.adapters.custom_netsuite.credentials import (
-  resolve_bundle,
+  credential_source_for,
+  field_defaults,
   sync_settings,
 )
 from robosystems.logger import logger
@@ -158,12 +160,19 @@ def build_journal_entry(
   *,
   connection_id: str,
   subsidiary_id: str | None = None,
+  journal_fields: Mapping[str, str] | None = None,
+  line_fields: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
   """The ``journalentry`` body for one draft entry (``posting_date``,
   ``memo``, ``line_items`` with amounts in cents).
 
-  The subsidiary is sent when the connection names one; otherwise NetSuite
-  applies its default (the only one, on an account without OneWorld)."""
+  The subsidiary is sent when the connection names one. Otherwise none is
+  sent, which an account without OneWorld needs; a OneWorld account refuses
+  the journal, and `_upsert_all` retries it with the account's only
+  subsidiary.
+
+  ``journal_fields`` and ``line_fields`` are the connection's values for
+  fields the account makes mandatory, sent as list references."""
   posting_date = entry.get("posting_date")
   body: dict[str, Any] = {
     "tranDate": (
@@ -182,6 +191,11 @@ def build_journal_entry(
     body["memo"] = str(entry["memo"])
   if subsidiary_id:
     body["subsidiary"] = {"id": str(subsidiary_id)}
+  for name, value in (journal_fields or {}).items():
+    body[name] = {"id": value}
+  for line in body["line"]["items"]:
+    for name, value in (line_fields or {}).items():
+      line[name] = {"id": value}
   return body
 
 
@@ -204,6 +218,41 @@ def _error_payload(
   }
 
 
+class SubsidiaryRequiredError(NetSuiteError):
+  """A OneWorld account with several subsidiaries, and a connection that
+  names none: a journal belongs to exactly one, and guessing could post the
+  entry to the wrong books."""
+
+
+def _asks_for_subsidiary(exc: NetSuiteRequestError) -> bool:
+  return exc.code == "FIELD_PARAM_REQD" and "subsidiary" in str(exc).lower()
+
+
+def only_subsidiary(client: NetSuiteClient) -> str | None:
+  """The account's only active, non-elimination subsidiary, for a journal
+  NetSuite refused for want of one (a OneWorld account asks even when it has
+  a single subsidiary). None when the subsidiary table can't be read or is
+  empty; `SubsidiaryRequiredError` when there are several to choose from."""
+  try:
+    rows = client.suiteql(queries.subsidiaries())
+  except NetSuiteRequestError as exc:
+    logger.info(f"No subsidiary table ({exc.code}) to pick a journal's from")
+    return None
+  candidates = sorted(
+    str(r.get("id"))
+    for r in rows
+    if r.get("iselimination") != "T" and r.get("isinactive") != "T"
+  )
+  if len(candidates) > 1:
+    raise SubsidiaryRequiredError(
+      f"NetSuite needs a subsidiary on each journal and the account has "
+      f"{len(candidates)} ({', '.join(candidates)}); set subsidiary_id on the "
+      "connection to say which one its journals belong to.",
+      code="netsuite_subsidiary_required",
+    )
+  return candidates[0] if candidates else None
+
+
 def _client_for(
   clients: dict[str, Any] | None,
   connection_id: str,
@@ -218,7 +267,7 @@ def _client_for(
   if isinstance(cached, NetSuiteClient):
     return cached
   client = NetSuiteClient(
-    credentials_from_bundle(account_id, resolve_bundle(stored_credentials))
+    credential_source_for(account_id, stored_credentials, connection_id=connection_id)
   )
   if clients is not None:
     clients[connection_id] = client
@@ -257,11 +306,17 @@ def post_event_to_netsuite(
     return {}
 
   subsidiary_id = sync_settings(stored_credentials)["subsidiary_id"] or None
+  journal_fields, line_fields = field_defaults(stored_credentials)
   built = [
     (
       entry_id,
       build_journal_entry(
-        session, entry, connection_id=connection_id, subsidiary_id=subsidiary_id
+        session,
+        entry,
+        connection_id=connection_id,
+        subsidiary_id=subsidiary_id,
+        journal_fields=journal_fields,
+        line_fields=line_fields,
       ),
     )
     for entry_id, entry in pending
@@ -291,12 +346,30 @@ def _upsert_all(
   clients: dict[str, Any] | None,
 ) -> dict[str, str]:
   published: dict[str, str] = {}
+  known = f"{connection_id}#subsidiary"
+  subsidiary = clients.get(known) if clients is not None else None
   for entry_id, body in built:
     external_id = journal_external_id(entry_id)
     try:
-      internal_id = client.upsert_record(
-        RECORD_TYPE, external_id, body, replace=_REPLACED_SUBLISTS
-      )
+      if subsidiary and "subsidiary" not in body:
+        body["subsidiary"] = {"id": subsidiary}
+      try:
+        internal_id = client.upsert_record(
+          RECORD_TYPE, external_id, body, replace=_REPLACED_SUBLISTS
+        )
+      except NetSuiteRequestError as exc:
+        # A refused PUT writes nothing, so it can be sent again.
+        if "subsidiary" in body or not _asks_for_subsidiary(exc):
+          raise
+        subsidiary = only_subsidiary(client)
+        if not subsidiary:
+          raise
+        if clients is not None:
+          clients[known] = subsidiary
+        body["subsidiary"] = {"id": subsidiary}
+        internal_id = client.upsert_record(
+          RECORD_TYPE, external_id, body, replace=_REPLACED_SUBLISTS
+        )
       if not internal_id:
         # No Location header: read the id back by the external id just set.
         internal_id = str(

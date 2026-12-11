@@ -12,6 +12,7 @@ from robosystems.adapters.custom_netsuite.client import NetSuiteClient, TbaCrede
 from robosystems.adapters.custom_netsuite.credentials import (
   NetSuiteNotConfiguredError,
   env_bundle,
+  field_defaults,
   resolve_bundle,
   stored_bundle,
   sync_settings,
@@ -57,6 +58,7 @@ def _env(**values) -> Mock:
     "NETSUITE_CONSUMER_SECRET",
     "NETSUITE_TOKEN_ID",
     "NETSUITE_TOKEN_SECRET",
+    "NETSUITE_OAUTH_CLIENT_ID",
   ):
     setattr(env, name, "")
   env.NETSUITE_AUTH_TYPE = "m2m"
@@ -173,7 +175,9 @@ class TestProbe:
 
 
 def _config(**overrides) -> NetSuiteConnectionConfig:
-  return NetSuiteConnectionConfig(**{"account_id": ACCOUNT_ID, **overrides})
+  return NetSuiteConnectionConfig(
+    **{"account_id": ACCOUNT_ID, "credential_source": "env", **overrides}
+  )
 
 
 @pytest.mark.unit
@@ -201,7 +205,12 @@ class TestCreate:
     }
     assert kwargs["credentials"] == {
       "credential_source": "env",
-      "sync_config": {"subsidiary_id": "2", "accounting_book_id": ""},
+      "sync_config": {
+        "subsidiary_id": "2",
+        "accounting_book_id": "",
+        "journal_fields": {},
+        "line_fields": {},
+      },
     }
     dispatch.assert_awaited_once_with("kg_test", "conn_ns", "user_1")
 
@@ -218,6 +227,101 @@ class TestCreate:
         )
     assert caught.value.status_code == 400
     assert "x" not in str(caught.value.detail).split()
+    create.assert_not_awaited()
+
+  @pytest.mark.asyncio
+  async def test_sign_in_is_the_default_and_waits_for_the_user(self):
+    create = AsyncMock(return_value={"connection_id": "conn_ns"})
+    dispatch = AsyncMock()
+    env = _env(NETSUITE_OAUTH_CLIENT_ID="public-client")
+    with (
+      patch(f"{CREDENTIALS}.env", env),
+      patch(f"{MODULE}.ConnectionService.create_connection", create),
+      patch(f"{MODULE}._dispatch_first_sync", dispatch),
+      patch(f"{MODULE}._open_client") as open_client,
+    ):
+      connection_id = await create_netsuite_connection(
+        "kg_test",
+        NetSuiteConnectionConfig(account_id=ACCOUNT_ID, subsidiary_id="2"),
+        "user_1",
+        "kg_test",
+        Mock(),
+      )
+
+    assert connection_id == "conn_ns"
+    kwargs = create.call_args.kwargs
+    assert kwargs["metadata"] == {"status": "pending_oauth", "realm_id": ACCOUNT_ID}
+    assert kwargs["credentials"] == {
+      "credential_source": "oauth",
+      "client_id": "public-client",
+      "sync_config": {
+        "subsidiary_id": "2",
+        "accounting_book_id": "",
+        "journal_fields": {},
+        "line_fields": {},
+      },
+    }
+    open_client.assert_not_called()
+    dispatch.assert_not_awaited()
+
+  @pytest.mark.asyncio
+  async def test_the_field_defaults_are_kept_with_the_connection(self):
+    create = AsyncMock(return_value={"connection_id": "conn_ns"})
+    with (
+      patch(f"{CREDENTIALS}.env", _env(NETSUITE_OAUTH_CLIENT_ID="public-client")),
+      patch(f"{MODULE}.ConnectionService.create_connection", create),
+    ):
+      await create_netsuite_connection(
+        "kg_test",
+        NetSuiteConnectionConfig(
+          account_id=ACCOUNT_ID,
+          journal_fields={"cseg_fund": "4"},
+          line_fields={"cseg_fund": "4", "department": "12"},
+        ),
+        "user_1",
+        "kg_test",
+        Mock(),
+      )
+
+    stored = create.call_args.kwargs["credentials"]
+    assert field_defaults(stored) == (
+      {"cseg_fund": "4"},
+      {"cseg_fund": "4", "department": "12"},
+    )
+    # The sync's own settings don't carry them.
+    assert sync_settings(stored) == {"subsidiary_id": "", "accounting_book_id": ""}
+
+  @pytest.mark.asyncio
+  async def test_a_connection_may_name_its_own_integration(self):
+    create = AsyncMock(return_value={"connection_id": "conn_ns"})
+    with (
+      patch(f"{CREDENTIALS}.env", _env(NETSUITE_OAUTH_CLIENT_ID="")),
+      patch(f"{MODULE}.ConnectionService.create_connection", create),
+    ):
+      await create_netsuite_connection(
+        "kg_test",
+        NetSuiteConnectionConfig(account_id=ACCOUNT_ID, client_id="own-client"),
+        "user_1",
+        "kg_test",
+        Mock(),
+      )
+    assert create.call_args.kwargs["credentials"]["client_id"] == "own-client"
+
+  @pytest.mark.asyncio
+  async def test_sign_in_without_a_client_id_is_refused(self):
+    create = AsyncMock()
+    with (
+      patch(f"{CREDENTIALS}.env", _env(NETSUITE_OAUTH_CLIENT_ID="")),
+      patch(f"{MODULE}.ConnectionService.create_connection", create),
+    ):
+      with pytest.raises(NetSuiteNotConfiguredError, match="NETSUITE_OAUTH_CLIENT_ID"):
+        await create_netsuite_connection(
+          "kg_test",
+          NetSuiteConnectionConfig(account_id=ACCOUNT_ID),
+          "user_1",
+          "kg_test",
+          Mock(),
+        )
     create.assert_not_awaited()
 
   @pytest.mark.asyncio
@@ -311,8 +415,44 @@ class TestSync:
       )
 
   @pytest.mark.asyncio
-  async def test_cleanup_has_nothing_to_revoke(self):
-    assert await cleanup_netsuite_connection({"connection_id": "c"}, "kg") is None
+  async def test_cleanup_has_nothing_to_revoke_on_the_deployments_credentials(
+    self,
+  ):
+    creds = Mock()
+    creds.get_credentials.return_value = stored_bundle({})
+    revoke = Mock()
+    with (
+      patch(
+        "robosystems.models.core.ConnectionCredentials.get_by_connection_id",
+        return_value=creds,
+      ),
+      patch(f"{MODULE}.revoke_grant", revoke),
+    ):
+      await cleanup_netsuite_connection(_connection(), "kg")
+    revoke.assert_not_called()
+
+  @pytest.mark.asyncio
+  async def test_cleanup_revokes_a_users_grant(self):
+    creds = Mock()
+    creds.get_credentials.return_value = {
+      "credential_source": "oauth",
+      "client_id": "public-client",
+      "access_token": "a",
+      "refresh_token": "r",
+      "expires_at": "2026-12-08T00:00:00+00:00",
+    }
+    revoke = Mock(return_value=True)
+    with (
+      patch(
+        "robosystems.models.core.ConnectionCredentials.get_by_connection_id",
+        return_value=creds,
+      ),
+      patch(f"{MODULE}.revoke_grant", revoke),
+    ):
+      await cleanup_netsuite_connection(_connection(), "kg")
+    account_id, grant = revoke.call_args.args
+    assert account_id == ACCOUNT_ID
+    assert (grant.client_id, grant.refresh_token) == ("public-client", "r")
 
 
 @pytest.mark.unit
@@ -352,6 +492,22 @@ class TestRegistrationAndModels:
       _config(account_id="123 OR 1=1")
     with pytest.raises(ValidationError):
       _config(subsidiary_id="1; DROP")
+
+  def test_field_defaults_take_script_ids_and_internal_ids(self):
+    config = _config(
+      journal_fields={"cseg_fund": "4"}, line_fields={"department": "12"}
+    )
+    assert config.journal_fields == {"cseg_fund": "4"}
+    assert config.line_fields == {"department": "12"}
+    with pytest.raises(ValidationError):
+      _config(line_fields={"cseg fund": "4"})
+    with pytest.raises(ValidationError):
+      _config(line_fields={"cseg_fund": "Unrestricted"})
+
+  def test_field_defaults_cant_replace_what_the_write_back_sets(self):
+    for name in ("account", "Debit", "subsidiary", "tranDate", "approved"):
+      with pytest.raises(ValidationError, match="set by the write-back"):
+        _config(line_fields={name: "1"})
 
   def test_netsuite_is_mirrored_until_write_back(self):
     assert default_write_policy_for_provider("netsuite") == WritePolicy.SHADOW.value

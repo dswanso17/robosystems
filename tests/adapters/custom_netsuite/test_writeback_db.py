@@ -23,6 +23,7 @@ from sqlalchemy import create_engine, text
 from sqlalchemy.orm import sessionmaker
 
 import robosystems.models.extensions  # noqa: F401  (register models on ExtensionsBase)
+from robosystems.adapters.custom_netsuite import queries
 from robosystems.adapters.custom_netsuite.client import NetSuiteClient, TbaCredentials
 from robosystems.adapters.custom_netsuite.pipeline.changes import (
   ChangePlan,
@@ -223,6 +224,94 @@ def test_the_connections_subsidiary_is_sent_when_it_names_one(db, fake, clients)
 
   (put,) = _puts(fake)
   assert json.loads(put.content)["subsidiary"] == {"id": "3"}
+
+
+def test_the_connections_field_defaults_go_on_the_journal_and_every_line(
+  db, fake, clients
+):
+  """An account that makes a segment mandatory gets the connection's value
+  for it, as a list reference, on the journal and on each line."""
+  fake.required_fields["journalentry"] = ("cseg_fund",)
+  ids = _accounts(db)
+  event = _event(db)
+  _rent(db, ids, event)
+
+  _publish(
+    db,
+    event,
+    clients,
+    stored={
+      "credential_source": "env",
+      "sync_config": {
+        "journal_fields": {"cseg_fund": "4"},
+        "line_fields": {"cseg_fund": "4", "department": "12"},
+      },
+    },
+  )
+
+  (put,) = _puts(fake)
+  body = json.loads(put.content)
+  assert body["cseg_fund"] == {"id": "4"}
+  assert [
+    (line["account"], line["cseg_fund"], line["department"])
+    for line in body["line"]["items"]
+  ] == [
+    ({"id": RENT}, {"id": "4"}, {"id": "12"}),
+    ({"id": CASH}, {"id": "4"}, {"id": "12"}),
+  ]
+
+
+def _one_world(fake: FakeNetSuite, *subsidiary_ids: str) -> None:
+  """A OneWorld account: every journal needs a subsidiary, even with one."""
+  fake.required_fields["journalentry"] = ("subsidiary",)
+  fake.suiteql_results[queries.subsidiaries()] = [
+    {"id": "1", "iselimination": "F", "isinactive": "F"},
+    {"id": "9", "iselimination": "T", "isinactive": "F"},
+    *({"id": sid, "iselimination": "F", "isinactive": "F"} for sid in subsidiary_ids),
+  ]
+
+
+def test_a_one_world_account_gets_its_only_subsidiary_on_the_journal(db, fake, clients):
+  """NetSuite refuses the first journal for want of a subsidiary; it is sent
+  again with the account's only one (elimination subsidiaries don't count),
+  and the rest of the run sends it up front."""
+  _one_world(fake)
+  ids = _accounts(db)
+  event = _event(db)
+  _rent(db, ids, event)
+  later = _event(db)
+  _rent(db, ids, later, memo="August rent", posting_date=date(2026, 8, 15))
+
+  _publish(db, event, clients)
+  _publish(db, later, clients)
+
+  bodies = [json.loads(put.content) for put in _puts(fake)]
+  assert [body.get("subsidiary") for body in bodies] == [
+    None,
+    {"id": "1"},
+    {"id": "1"},
+  ]
+  journals = [rec for key, rec in fake.records.items() if key[0] == "journalentry"]
+  assert [rec["subsidiary"] for rec in journals] == [{"id": "1"}, {"id": "1"}]
+
+
+def test_a_one_world_account_with_several_subsidiaries_publishes_nothing(
+  db, fake, clients
+):
+  """Picking one of several could post to the wrong books: the connection
+  has to name it."""
+  _one_world(fake, "2")
+  ids = _accounts(db)
+  event = _event(db)
+  _rent(db, ids, event)
+
+  with pytest.raises(NetSuiteWritebackError) as caught:
+    _publish(db, event, clients)
+
+  assert caught.value.payload["netsuite_error_code"] == "netsuite_subsidiary_required"
+  assert "subsidiary_id" in caught.value.payload["message"]
+  assert caught.value.published == {}
+  assert not [key for key in fake.records if key[0] == "journalentry"]
 
 
 def test_publishing_again_updates_the_same_journal(db, fake, clients):
