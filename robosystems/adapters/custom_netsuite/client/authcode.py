@@ -56,7 +56,14 @@ REAUTH_ERRORS = frozenset(
 )
 
 
-def authorize_endpoint(account_id: str) -> str:
+# NetSuite's shared login, for a user whose account isn't known yet: they
+# sign in, pick an account and role, and the callback names the account.
+SHARED_AUTHORIZE_ENDPOINT = "https://system.netsuite.com/app/login/oauth2/authorize.nl"
+
+
+def authorize_endpoint(account_id: str | None) -> str:
+  if not account_id:
+    return SHARED_AUTHORIZE_ENDPOINT
   host = account_host(account_id)
   return f"https://{host}.app.netsuite.com/app/login/oauth2/authorize.nl"
 
@@ -88,7 +95,7 @@ def pkce_challenge(verifier: str) -> str:
 
 
 def authorize_url(
-  account_id: str,
+  account_id: str | None,
   *,
   client_id: str,
   redirect_uri: str,
@@ -97,7 +104,8 @@ def authorize_url(
   scopes: Sequence[str] = DEFAULT_SCOPES,
 ) -> str:
   """Where the user signs in. The account-specific host, so the user lands
-  on the account the connection was created for."""
+  on the account the connection was created for; NetSuite's shared login
+  when the connection names no account yet."""
   if not client_id:
     raise ValueError("A NetSuite authorization needs the integration's client id")
   if not _STATE_MIN <= len(state) <= _STATE_MAX:

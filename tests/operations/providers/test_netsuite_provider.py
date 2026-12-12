@@ -265,6 +265,25 @@ class TestCreate:
     dispatch.assert_not_awaited()
 
   @pytest.mark.asyncio
+  async def test_sign_in_without_an_account_leaves_it_to_the_callback(self):
+    create = AsyncMock(return_value={"connection_id": "conn_ns"})
+    env = _env(NETSUITE_OAUTH_CLIENT_ID="public-client")
+    with (
+      patch(f"{CREDENTIALS}.env", env),
+      patch(f"{MODULE}.ConnectionService.create_connection", create),
+      patch(f"{MODULE}._open_client") as open_client,
+    ):
+      await create_netsuite_connection(
+        "kg_test", NetSuiteConnectionConfig(), "user_1", "kg_test", Mock()
+      )
+
+    assert create.call_args.kwargs["metadata"] == {
+      "status": "pending_oauth",
+      "realm_id": None,
+    }
+    open_client.assert_not_called()
+
+  @pytest.mark.asyncio
   async def test_the_field_defaults_are_kept_with_the_connection(self):
     create = AsyncMock(return_value={"connection_id": "conn_ns"})
     with (
@@ -486,6 +505,15 @@ class TestRegistrationAndModels:
       provider="netsuite", netsuite_config=_config(accounting_book_id="1")
     )
     assert request.netsuite_config is not None
+
+  def test_sign_in_may_leave_the_account_to_the_user(self):
+    config = NetSuiteConnectionConfig()
+    assert config.account_id is None
+    assert config.credential_source == "oauth"
+
+  def test_the_deployments_credentials_need_an_account(self):
+    with pytest.raises(ValidationError, match="account_id is required"):
+      NetSuiteConnectionConfig(credential_source="env")
 
   def test_the_config_takes_ids_only(self):
     with pytest.raises(ValidationError):

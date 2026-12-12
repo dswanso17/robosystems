@@ -55,7 +55,9 @@ def _stored(**extra) -> dict:
   }
 
 
-def _connection(status="pending_oauth", last_sync=None, stored=None) -> dict:
+def _connection(
+  status="pending_oauth", last_sync=None, stored=None, account=ACCOUNT_ID
+) -> dict:
   return {
     "connection_id": CONNECTION_ID,
     "provider": "netsuite",
@@ -63,7 +65,7 @@ def _connection(status="pending_oauth", last_sync=None, stored=None) -> dict:
     "status": status,
     "created_at": datetime.now(UTC),
     "updated_at": datetime.now(UTC),
-    "metadata": {"realm_id": ACCOUNT_ID, "last_sync": last_sync},
+    "metadata": {"realm_id": account, "last_sync": last_sync},
     "credentials": _stored() if stored is None else stored,
   }
 
@@ -358,3 +360,69 @@ class TestCallback:
     with pytest.raises(HTTPException) as caught:
       await callback(code, started.state)
     assert caught.value.status_code == 400
+
+
+@pytest.mark.unit
+class TestSharedLogin:
+  """A connection created without an account id: the user signs in at
+  NetSuite's shared login and the callback's `company` names the account,
+  as a QuickBooks company does."""
+
+  @pytest.mark.asyncio
+  async def test_sends_the_user_to_netsuites_shared_login(self, states):
+    result = await _init(_connection(account=None))
+    assert result.auth_url is not None
+    parts = urlsplit(result.auth_url)
+    assert parts.hostname == "system.netsuite.com"
+    assert parts.path == "/app/login/oauth2/authorize.nl"
+    assert dict(parse_qsl(parts.query))["code_challenge_method"] == "S256"
+
+  @pytest.mark.asyncio
+  async def test_the_callback_names_the_account(self, fake, states):
+    started = await _init(_connection(account=None))
+    assert started.auth_url is not None
+    callback = _Callback(_connection(account=None))
+    with patch("robosystems.operations.connection_service.assert_same_company"):
+      result = await callback(
+        fake.sign_in(started.auth_url), started.state, "1234567_sb1"
+      )
+    assert result["success"] is True
+    kwargs = callback.update.call_args.kwargs
+    assert kwargs["metadata"]["realm_id"] == ACCOUNT_ID
+    callback.keeper.become_keeper.assert_called_once()
+
+  @pytest.mark.asyncio
+  async def test_a_callback_without_a_company_is_refused(self, fake, states):
+    started = await _init(_connection(account=None))
+    assert started.auth_url is not None
+    callback = _Callback(_connection(account=None))
+    with pytest.raises(HTTPException) as caught:
+      await callback(fake.sign_in(started.auth_url), started.state, None)
+    assert caught.value.status_code == 400
+    assert fake.calls("/services/rest/auth/oauth2") == []
+    callback.credentials.update_credentials.assert_not_called()
+
+  @pytest.mark.asyncio
+  async def test_another_account_than_built_the_books_is_refused(self, fake, states):
+    from robosystems.operations.connection_service import ProviderConflictError
+
+    started = await _init(_connection(account=None))
+    assert started.auth_url is not None
+    callback = _Callback(_connection(account=None))
+    conflict = ProviderConflictError("OTHER_COMPANY_BOOKS", "built by another")
+    with (
+      patch(
+        "robosystems.operations.connection_service.assert_same_company",
+        side_effect=conflict,
+      ) as same,
+      patch(
+        "robosystems.operations.connection_service.withdraw_pending_connection"
+      ) as withdraw,
+    ):
+      with pytest.raises(HTTPException) as caught:
+        await callback(fake.sign_in(started.auth_url), started.state, ACCOUNT_ID)
+    assert caught.value.status_code == 409
+    assert same.call_args.args[1:3] == ("netsuite", ACCOUNT_ID)
+    withdraw.assert_called_once()
+    assert fake.calls("/services/rest/auth/oauth2") == []
+    callback.credentials.update_credentials.assert_not_called()

@@ -100,14 +100,17 @@ class NetSuiteConnectionConfig(BaseModel):
   write-back posts.
   """
 
-  account_id: str = Field(
-    ...,
+  account_id: str | None = Field(
+    None,
     min_length=1,
     max_length=64,
     pattern=r"^[A-Za-z0-9_-]+$",
     description=(
       "The NetSuite account id, as in the account's URLs (a sandbox's ends "
-      "in `_SB1`, or `-sb1` in a host name)."
+      "in `_SB1`, or `-sb1` in a host name). Required with `env`. With "
+      "`oauth` it may be omitted: the user then signs in at NetSuite's "
+      "shared login and the account they choose is taken from the callback, "
+      "as a QuickBooks company is."
     ),
   )
   subsidiary_id: str | None = Field(
@@ -161,6 +164,14 @@ class NetSuiteConnectionConfig(BaseModel):
       "as field script id → internal id of the value."
     ),
   )
+
+  @model_validator(mode="after")
+  def validate_account_for_env(self) -> Self:
+    """The deployment's own credentials are proven against one account at
+    once, so `env` must name it."""
+    if self.credential_source == "env" and not self.account_id:
+      raise ValueError("account_id is required when credential_source is env")
+    return self
 
   @field_validator("journal_fields", "line_fields")
   @classmethod

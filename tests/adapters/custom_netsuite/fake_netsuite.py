@@ -156,7 +156,10 @@ class FakeNetSuite:
     assert self.public_client is not None, "no integration record for sign-in"
     parts = urlsplit(authorize_url)
     host = self.host.replace(".suitetalk.api.", ".app.")
-    assert parts.scheme == "https" and parts.hostname == host, parts
+    # The account's own login, or NetSuite's shared one, where the user
+    # picks this account.
+    assert parts.scheme == "https", parts
+    assert parts.hostname in (host, "system.netsuite.com"), parts
     assert parts.path == _AUTHORIZE_PATH, parts.path
     params = dict(parse_qsl(parts.query))
     assert params["response_type"] == "code"

@@ -140,18 +140,20 @@ async def create_netsuite_connection(
     )
     return str(connection_data["connection_id"])
 
+  account_id = config.account_id
+  if not account_id:
+    raise ValueError("A NetSuite connection on env credentials needs account_id")
   bundle = env_bundle()
   try:
-    entity_name = await asyncio.to_thread(probe_account, config.account_id, bundle)
+    entity_name = await asyncio.to_thread(probe_account, account_id, bundle)
   except (NetSuiteAuthError, NetSuiteError, httpx.HTTPError) as exc:
     logger.warning(
-      f"NetSuite refused the credentials for account {config.account_id}: "
-      f"{type(exc).__name__}"
+      f"NetSuite refused the credentials for account {account_id}: {type(exc).__name__}"
     )
     raise HTTPException(
       status_code=status.HTTP_400_BAD_REQUEST,
       detail=(
-        f"NetSuite account {config.account_id} refused this deployment's "
+        f"NetSuite account {account_id} refused this deployment's "
         "credentials, or its role cannot run SuiteQL."
       ),
     ) from exc
@@ -163,7 +165,7 @@ async def create_netsuite_connection(
     credentials=stored_bundle(sync_config),
     metadata={
       "status": "connected",
-      "realm_id": config.account_id,
+      "realm_id": account_id,
       "entity_name": entity_name,
     },
     graph_id=graph_id,
@@ -206,8 +208,14 @@ def _sign_in_bundle(connection: dict[str, Any]) -> dict[str, Any]:
   return stored
 
 
+def _configured_account(connection: dict[str, Any]) -> str | None:
+  """The account the connection was created for, or None when the user
+  picks it at NetSuite's shared login."""
+  return str((connection.get("metadata") or {}).get("realm_id") or "") or None
+
+
 def _account_id(connection: dict[str, Any]) -> str:
-  account_id = str((connection.get("metadata") or {}).get("realm_id") or "")
+  account_id = _configured_account(connection) or ""
   if not account_id:
     raise create_error_response(
       status_code=status.HTTP_400_BAD_REQUEST,
@@ -253,7 +261,7 @@ def start_netsuite_sign_in(
   from .oauth_handler import OAuthState
 
   stored = _sign_in_bundle(connection)
-  account_id = _account_id(connection)
+  account_id = _configured_account(connection)
   client_id = oauth_client_id(str(stored.get("client_id") or "") or None)
   callback = _sign_in_redirect_uri(redirect_uri)
   verifier, challenge = pkce_pair()
@@ -272,6 +280,47 @@ def start_netsuite_sign_in(
     code_challenge=challenge,
   )
   return url, state
+
+
+def _account_from_callback(
+  graph_id: str,
+  connection: dict[str, Any],
+  connection_id: str,
+  company: str | None,
+  db: Session,
+) -> str:
+  """The account a user picked at NetSuite's shared login, from the
+  callback's ``company``. As with a QuickBooks company, only the account
+  that built the graph's books may attach to them: another is refused (409)
+  before the code is exchanged, and a pending connection is withdrawn."""
+  from ..connection_service import (
+    ProviderConflictError,
+    assert_same_company,
+    withdraw_pending_connection,
+  )
+
+  try:
+    account_id = account_realm(company or "")
+  except ValueError:
+    raise create_error_response(
+      status_code=status.HTTP_400_BAD_REQUEST,
+      detail=(
+        "NetSuite's callback named no account. Pass its `company` as "
+        "`realm_id`, or start the connection again."
+      ),
+      code=ErrorCode.INVALID_INPUT,
+    ) from None
+  if connection.get("status") == "pending_oauth":
+    try:
+      assert_same_company(graph_id, PROVIDER, account_id, db)
+    except ProviderConflictError as conflict:
+      withdraw_pending_connection(connection_id, db)
+      raise create_error_response(
+        status_code=conflict.http_status,
+        detail=conflict.message,
+        code=conflict.code,
+      ) from conflict
+  return account_id
 
 
 def _same_account(company: str, account_id: str) -> bool:
@@ -305,13 +354,16 @@ async def complete_netsuite_sign_in(
   from ..connection_service import dispatch_first_sync
 
   stored = _sign_in_bundle(connection)
-  account_id = _account_id(connection)
   if not code_verifier:
     raise create_error_response(
       status_code=status.HTTP_400_BAD_REQUEST,
       detail="Invalid or expired OAuth state",
       code=ErrorCode.INVALID_INPUT,
     )
+  configured = _configured_account(connection)
+  account_id = configured or _account_from_callback(
+    graph_id, connection, connection_id, company, db
+  )
   if company and not _same_account(company, account_id):
     raise create_error_response(
       status_code=status.HTTP_409_CONFLICT,
@@ -388,6 +440,7 @@ async def complete_netsuite_sign_in(
   metadata.update(
     {
       "status": "connected",
+      "realm_id": account_id,
       "last_auth": datetime.now(UTC).isoformat(),
       **({"entity_name": entity_name} if entity_name else {}),
     }
